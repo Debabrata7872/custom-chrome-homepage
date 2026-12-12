@@ -1,6 +1,4 @@
-import { getAdminAuth } from './_lib/firebaseAdmin.js';
-import { handleCorsAndPost, normalizeEmail } from './_lib/http.js';
-import { sendMagicLinkEmail } from './_lib/mailer.js';
+import { handleCorsAndPost, normalizeEmail, sendJson } from './_lib/http.js';
 
 function resolveContinueUrl(requestedUrl, originHeader) {
   for (const candidate of [requestedUrl, process.env.APP_URL, originHeader]) {
@@ -12,22 +10,27 @@ function resolveContinueUrl(requestedUrl, originHeader) {
 }
 
 export default async function handler(req, res) {
-  if (await handleCorsAndPost(req, res)) return;
-
   try {
+    if (await handleCorsAndPost(req, res)) return;
+
     const email = normalizeEmail(req.body?.email);
     if (!email || !email.includes('@')) {
-      res.status(400).json({ error: 'Please provide a valid email address.' });
+      sendJson(res, 400, { error: 'Please provide a valid email address.' });
       return;
     }
 
     const targetUrl = resolveContinueUrl(req.body?.continueUrl, req.headers?.origin);
     if (!targetUrl) {
-      res.status(400).json({
+      sendJson(res, 400, {
         error: 'APP_URL (or VITE_APP_URL) must be set to an http(s) URL for Magic Link sign-in.'
       });
       return;
     }
+
+    const [{ getAdminAuth }, { sendMagicLinkEmail }] = await Promise.all([
+      import('./_lib/firebaseAdmin.js'),
+      import('./_lib/mailer.js')
+    ]);
 
     const adminAuth = getAdminAuth();
     const magicLink = await adminAuth.generateSignInWithEmailLink(email, {
@@ -37,9 +40,9 @@ export default async function handler(req, res) {
 
     await sendMagicLinkEmail({ to: email, magicLink });
 
-    res.status(200).json({ ok: true });
+    sendJson(res, 200, { ok: true });
   } catch (err) {
     console.error('send-magic-link failed:', err);
-    res.status(500).json({ error: err?.message || 'Failed to send Magic Link email.' });
+    sendJson(res, 500, { error: err?.message || 'Failed to send Magic Link email.' });
   }
 }

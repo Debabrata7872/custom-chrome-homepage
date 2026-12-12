@@ -1,23 +1,26 @@
-import { getAdminAuth } from './_lib/firebaseAdmin.js';
-import { handleCorsAndPost, normalizeEmail } from './_lib/http.js';
-import { createResetToken, verifyOtpToken } from './_lib/otpCrypto.js';
+import { handleCorsAndPost, normalizeEmail, sendJson } from './_lib/http.js';
 
 export default async function handler(req, res) {
-  if (await handleCorsAndPost(req, res)) return;
-
   try {
+    if (await handleCorsAndPost(req, res)) return;
+
     const email = normalizeEmail(req.body?.email);
     const otp = String(req.body?.otp || '').trim();
     const otpToken = req.body?.otpToken;
 
     if (!email || !/^\d{6}$/.test(otp)) {
-      res.status(400).json({ error: 'Please enter the 6-digit verification code.' });
+      sendJson(res, 400, { error: 'Please enter the 6-digit verification code.' });
       return;
     }
 
+    const [{ getAdminAuth }, { createResetToken, verifyOtpToken }] = await Promise.all([
+      import('./_lib/firebaseAdmin.js'),
+      import('./_lib/otpCrypto.js')
+    ]);
+
     const verification = verifyOtpToken(email, otp, otpToken);
     if (!verification.valid) {
-      res.status(400).json({ error: verification.error });
+      sendJson(res, 400, { error: verification.error });
       return;
     }
 
@@ -26,9 +29,9 @@ export default async function handler(req, res) {
     const customToken = await adminAuth.createCustomToken(userRecord.uid);
     const resetToken = createResetToken(userRecord.uid, email);
 
-    res.status(200).json({ ok: true, customToken, resetToken });
+    sendJson(res, 200, { ok: true, customToken, resetToken });
   } catch (err) {
     console.error('verify-otp failed:', err);
-    res.status(500).json({ error: err?.message || 'Failed to verify OTP code.' });
+    sendJson(res, 500, { error: err?.message || 'Failed to verify OTP code.' });
   }
 }

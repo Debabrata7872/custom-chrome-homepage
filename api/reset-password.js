@@ -1,23 +1,26 @@
-import { getAdminAuth } from './_lib/firebaseAdmin.js';
-import { handleCorsAndPost } from './_lib/http.js';
-import { verifyResetToken } from './_lib/otpCrypto.js';
+import { handleCorsAndPost, sendJson } from './_lib/http.js';
 
 const STRONG_PASSWORD_REGEX = /^(?=.*[A-Z])(?=.*[!@#$&*]).{6,}$/;
 
 export default async function handler(req, res) {
-  if (await handleCorsAndPost(req, res)) return;
-
   try {
+    if (await handleCorsAndPost(req, res)) return;
+
     const { resetToken, newPassword } = req.body || {};
+
+    const [{ getAdminAuth }, { verifyResetToken }] = await Promise.all([
+      import('./_lib/firebaseAdmin.js'),
+      import('./_lib/otpCrypto.js')
+    ]);
 
     const verification = verifyResetToken(resetToken);
     if (!verification.valid) {
-      res.status(400).json({ error: verification.error });
+      sendJson(res, 400, { error: verification.error });
       return;
     }
 
     if (typeof newPassword !== 'string' || !STRONG_PASSWORD_REGEX.test(newPassword)) {
-      res.status(400).json({
+      sendJson(res, 400, {
         error: 'Password must be 6+ chars, include 1 uppercase & 1 special character (!@#$&*).'
       });
       return;
@@ -26,9 +29,9 @@ export default async function handler(req, res) {
     const adminAuth = getAdminAuth();
     await adminAuth.updateUser(verification.uid, { password: newPassword });
 
-    res.status(200).json({ ok: true });
+    sendJson(res, 200, { ok: true });
   } catch (err) {
     console.error('reset-password failed:', err);
-    res.status(500).json({ error: err?.message || 'Failed to update password.' });
+    sendJson(res, 500, { error: err?.message || 'Failed to update password.' });
   }
 }

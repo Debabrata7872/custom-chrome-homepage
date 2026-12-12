@@ -16,14 +16,18 @@ function parseServiceAccountJson(rawJson, sourceLabel) {
 }
 
 function findLocalServiceAccountFile() {
-  const cwd = process.cwd();
-  const preferredPath = path.resolve(cwd, 'firebase-service-account.json');
-  if (fs.existsSync(preferredPath)) return preferredPath;
+  try {
+    const cwd = process.cwd();
+    const preferredPath = path.resolve(cwd, 'firebase-service-account.json');
+    if (fs.existsSync(preferredPath)) return preferredPath;
 
-  const adminSdkFile = fs
-    .readdirSync(cwd)
-    .find((name) => name.includes('firebase-adminsdk') && name.endsWith('.json'));
-  return adminSdkFile ? path.resolve(cwd, adminSdkFile) : null;
+    const adminSdkFile = fs
+      .readdirSync(cwd)
+      .find((name) => name.includes('firebase-adminsdk') && name.endsWith('.json'));
+    return adminSdkFile ? path.resolve(cwd, adminSdkFile) : null;
+  } catch {
+    return null;
+  }
 }
 
 function loadServiceAccountCredential() {
