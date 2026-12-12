@@ -1,13 +1,15 @@
 {
   "name": "my-dashboard",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "version:bump": "node scripts/bump-version.mjs",
+    "prepare": "node -e \"import('child_process').then(c=>{try{c.execSync('git rev-parse --git-dir',{stdio:'ignore'});c.execSync('git config core.hooksPath .githooks',{stdio:'ignore'});}catch{}})\""
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",
@@ -15,7 +17,9 @@
     "@dnd-kit/utilities": "^3.2.2",
     "@tailwindcss/postcss": "^4.2.1",
     "firebase": "^12.10.0",
+    "firebase-admin": "^14.6.0",
     "lucide-react": "^0.575.0",
+    "nodemailer": "^10.6.6",
     "prop-types": "^15.8.1",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",

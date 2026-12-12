@@ -53,3 +53,35 @@ export const compressImage = (base64Str, maxWidth = 1920, maxHeight = 1080, qual
     };
   });
 };
+
+/**
+ * Fetches a remote image (when CORS allows) and compresses it to a lightweight JPEG data URL for offline caching.
+ * Returns null if fetching or compression fails.
+ * @param {string} url - Remote image URL.
+ * @param {number} maxWidth - Maximum width for cached background.
+ * @param {number} maxHeight - Maximum height for cached background.
+ * @param {number} quality - JPEG compression quality (0.0 to 1.0).
+ * @returns {Promise<string|null>}
+ */
+export const cacheRemoteImage = async (url, maxWidth = 1280, maxHeight = 720, quality = 0.65) => {
+  if (!url) return null;
+  if (url.startsWith('data:')) return url;
+
+  try {
+    const response = await fetch(url, { mode: 'cors', cache: 'no-cache' });
+    if (!response.ok) return null;
+
+    const blob = await response.blob();
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('Failed to read image blob'));
+      reader.readAsDataURL(blob);
+    });
+
+    if (typeof dataUrl !== 'string') return null;
+    return await compressImage(dataUrl, maxWidth, maxHeight, quality);
+  } catch {
+    return null;
+  }
+};

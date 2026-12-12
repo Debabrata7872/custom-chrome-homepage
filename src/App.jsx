@@ -1,11 +1,11 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Search, Plus, Trash2, CloudSun, MapPin, Image as ImageIcon, X, Loader2, CheckCircle, LogOut, ShieldCheck, Settings, RefreshCw, GripVertical, Pencil, Check, Calendar } from 'lucide-react';
+import { Search, Plus, Trash2, CloudSun, MapPin, Image as ImageIcon, X, Loader2, CheckCircle, LogOut, ShieldCheck, Settings, RefreshCw, GripVertical, Pencil, Check, Calendar, Mail, Eye, EyeOff } from 'lucide-react';
 import { useRegisterSW } from 'virtual:pwa-register/react';
 
 // --- Firebase Imports ---
 import { auth, db } from './firebase';
-import { signInWithPopup, GoogleAuthProvider, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, onAuthStateChanged, fetchSignInMethodsForEmail, sendSignInLinkToEmail, isSignInWithEmailLink, signInWithEmailLink, updateProfile, signInAnonymously, linkWithCredential, EmailAuthProvider, sendEmailVerification, signInWithCredential } from 'firebase/auth';
-import { doc, setDoc, getDoc, updateDoc, increment, arrayUnion, onSnapshot } from 'firebase/firestore';
+import { signInWithPopup, GoogleAuthProvider, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, onAuthStateChanged, fetchSignInMethodsForEmail, isSignInWithEmailLink, signInWithEmailLink, updateProfile, signInAnonymously, linkWithCredential, EmailAuthProvider, sendEmailVerification, signInWithCredential, signInWithCustomToken } from 'firebase/auth';
+import { doc, setDoc, getDoc, getDocFromServer, runTransaction, updateDoc, increment, arrayUnion, onSnapshot } from 'firebase/firestore';
 
 // --- Drag and Drop ---
 import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, useSensors } from '@dnd-kit/core';
@@ -18,7 +18,287 @@ import SortableLink from './components/SortableLink';
 
 // --- Constants & Utils ---
 import { ADMIN_EMAIL, MAX_LINKS } from './constants';
-import { getTodayStr, compressImage } from './utils';
+import { getTodayStr, compressImage, cacheRemoteImage } from './utils';
+import DEFAULT_BG_IMAGE from './assets/default-bg.jpg';
+
+const CACHED_BG_URL_KEY = 'cachedBgUrl';
+const CACHED_BG_DATA_KEY = 'cachedBgData';
+const STRONG_PASSWORD_REGEX = /^(?=.*[A-Z])(?=.*[!@#$&*]).{6,}$/;
+const STRONG_PASSWORD_MSG = 'Password must be 6+ chars, include 1 uppercase & 1 special character (!@#$&*).';
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+
+const postAuthApi = async (endpoint, payload) => {
+  const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.error || `Request failed (${response.status})`);
+  }
+  return data;
+};
+
+const createStrongPassword = () => {
+  const upper = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  const digits = '0123456789';
+  const symbols = '!@#$&*';
+  const all = `abcdefghijklmnopqrstuvwxyz${upper}${digits}${symbols}`;
+  let result =
+    upper.charAt(Math.floor(Math.random() * upper.length)) +
+    digits.charAt(Math.floor(Math.random() * digits.length));
+  for (let i = 0; i < 13; i++) {
+    result += all.charAt(Math.floor(Math.random() * all.length));
+  }
+  return `${result}${symbols.charAt(Math.floor(Math.random() * symbols.length))}`;
+};
+
+const getPasswordStrength = (pwd) => {
+  if (!pwd) return null;
+  let score = 0;
+  if (pwd.length >= 6) score += 1;
+  if (pwd.length >= 10) score += 1;
+  if (/[A-Z]/.test(pwd)) score += 1;
+  if (/[0-9]/.test(pwd)) score += 1;
+  if (/[!@#$&*]/.test(pwd)) score += 1;
+
+  if (!STRONG_PASSWORD_REGEX.test(pwd)) {
+    return score >= 3
+      ? { label: 'Fair', textColor: 'text-amber-400', barColor: 'bg-amber-400', bars: 2 }
+      : { label: 'Weak', textColor: 'text-red-400', barColor: 'bg-red-400', bars: 1 };
+  }
+
+  return score >= 5
+    ? { label: 'Very Strong', textColor: 'text-emerald-400', barColor: 'bg-emerald-400', bars: 3 }
+    : { label: 'Strong', textColor: 'text-green-400', barColor: 'bg-green-400', bars: 3 };
+};
+
+const DEFAULT_LOCATION = {
+  city: 'Barrackpore',
+  timezone: 'Asia/Kolkata',
+  temp: '28°C',
+  desc: 'Partly Cloudy',
+  icon: null
+};
+
+const DEFAULT_TASKS = [
+  { id: 1, text: 'Review project proposals', completed: false },
+  { id: 2, text: 'Reply to emails', completed: true }
+];
+
+const USER_STORAGE_KEYS = [
+  'links',
+  'tasksByDate',
+  'currentLocation',
+  'customBg',
+  'customBgBlur',
+  'userName',
+  'is24Hour',
+  'showSeconds',
+  'cached_user',
+  'login_method',
+  'user_ip_stored',
+  'totalTimeSpent',
+  'timeSpentByDate',
+  'emailForSignIn'
+];
+
+const hasChromeLocalStorage = () =>
+  typeof window !== 'undefined' &&
+  window.location.protocol === 'chrome-extension:' &&
+  window.chrome &&
+  window.chrome.storage &&
+  window.chrome.storage.local;
+
+const safeJsonParse = (raw, fallback) => {
+  try {
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
+const resolveLoginMethod = (currentUser) => {
+  if (currentUser.email) {
+    const isGoogle = currentUser.providerData.some((p) => p.providerId === 'google.com');
+    return isGoogle ? 'google' : 'email';
+  }
+  const cachedMethod = localStorage.getItem('login_method');
+  if (cachedMethod === 'named_guest' || cachedMethod === 'guest') {
+    return cachedMethod;
+  }
+  return currentUser.displayName && currentUser.displayName !== 'Guest' ? 'named_guest' : 'guest';
+};
+
+const normalizeUserDocData = (data, currentUser) => {
+  const todayStr = getTodayStr();
+  const tasksByDate = data.tasksByDate
+    ? data.tasksByDate
+    : data.tasks
+      ? { [todayStr]: data.tasks }
+      : {};
+  const loc = data.currentLocation || DEFAULT_LOCATION;
+
+  return {
+    links: Array.isArray(data.links) ? data.links : DEFAULT_LINKS,
+    tasksByDate,
+    currentLocation: {
+      city: loc.city ?? DEFAULT_LOCATION.city,
+      timezone: loc.timezone ?? DEFAULT_LOCATION.timezone,
+      timezoneOffset: loc.timezoneOffset ?? undefined,
+      temp: loc.temp ?? DEFAULT_LOCATION.temp,
+      desc: loc.desc ?? DEFAULT_LOCATION.desc,
+      icon: loc.icon ?? null
+    },
+    customBg: data.customBg ?? null,
+    customBgBlur: data.customBgBlur !== undefined ? data.customBgBlur : true,
+    userName: data.userName ?? (currentUser?.displayName || ''),
+    email: data.email ?? currentUser?.email ?? null,
+    is24Hour: data.is24Hour !== undefined ? data.is24Hour : false,
+    showSeconds: data.showSeconds !== undefined ? data.showSeconds : true
+  };
+};
+
+const areUserStatesEqual = (dbData, localState) => {
+  if (!dbData) return false;
+  if ((dbData.userName ?? '') !== (localState.userName ?? '')) return false;
+  if ((dbData.customBg ?? null) !== (localState.customBg ?? null)) return false;
+  if ((dbData.customBgBlur ?? true) !== (localState.customBgBlur ?? true)) return false;
+  if ((dbData.is24Hour ?? false) !== (localState.is24Hour ?? false)) return false;
+  if ((dbData.showSeconds ?? true) !== (localState.showSeconds ?? true)) return false;
+
+  const dbLoc = dbData.currentLocation || DEFAULT_LOCATION;
+  const localLoc = localState.currentLocation || DEFAULT_LOCATION;
+  if (
+    (dbLoc.city ?? DEFAULT_LOCATION.city) !== (localLoc.city ?? DEFAULT_LOCATION.city) ||
+    (dbLoc.timezone ?? DEFAULT_LOCATION.timezone) !== (localLoc.timezone ?? DEFAULT_LOCATION.timezone) ||
+    (dbLoc.temp ?? DEFAULT_LOCATION.temp) !== (localLoc.temp ?? DEFAULT_LOCATION.temp) ||
+    (dbLoc.desc ?? DEFAULT_LOCATION.desc) !== (localLoc.desc ?? DEFAULT_LOCATION.desc) ||
+    (dbLoc.icon ?? null) !== (localLoc.icon ?? null) ||
+    (dbLoc.timezoneOffset ?? undefined) !== (localLoc.timezoneOffset ?? undefined)
+  ) {
+    return false;
+  }
+
+  const dbLinks = dbData.links || [];
+  const localLinks = localState.links || [];
+  if (dbLinks.length !== localLinks.length) return false;
+  for (let i = 0; i < localLinks.length; i++) {
+    if (
+      dbLinks[i].id !== localLinks[i].id ||
+      dbLinks[i].name !== localLinks[i].name ||
+      dbLinks[i].url !== localLinks[i].url ||
+      dbLinks[i].icon !== localLinks[i].icon
+    ) {
+      return false;
+    }
+  }
+
+  return JSON.stringify(dbData.tasksByDate || {}) === JSON.stringify(localState.tasksByDate || {});
+};
+
+const readLocalGuestBackup = () => {
+  const todayStr = getTodayStr();
+  return {
+    links: safeJsonParse(localStorage.getItem('links'), DEFAULT_LINKS),
+    tasksByDate: safeJsonParse(localStorage.getItem('tasksByDate'), {}),
+    currentLocation: safeJsonParse(localStorage.getItem('currentLocation'), DEFAULT_LOCATION),
+    customBg: safeJsonParse(localStorage.getItem('customBg'), null),
+    customBgBlur: safeJsonParse(localStorage.getItem('customBgBlur'), true),
+    is24Hour: safeJsonParse(localStorage.getItem('is24Hour'), false),
+    showSeconds: safeJsonParse(localStorage.getItem('showSeconds'), true),
+    totalTimeSpent: parseInt(localStorage.getItem('totalTimeSpent') || '0', 10) || 0,
+    timeSpentByDate: safeJsonParse(localStorage.getItem('timeSpentByDate'), { [todayStr]: 0 })
+  };
+};
+
+const persistUserBundleToStorage = (bundle, cachedUserInfo = null, loginMethod = null) => {
+  try {
+    localStorage.setItem('links', JSON.stringify(bundle.links));
+    localStorage.setItem('tasksByDate', JSON.stringify(bundle.tasksByDate));
+    localStorage.setItem('currentLocation', JSON.stringify(bundle.currentLocation));
+    if (bundle.customBg) localStorage.setItem('customBg', JSON.stringify(bundle.customBg));
+    else localStorage.removeItem('customBg');
+    localStorage.setItem('customBgBlur', JSON.stringify(bundle.customBgBlur));
+    localStorage.setItem('userName', JSON.stringify(bundle.userName));
+    localStorage.setItem('is24Hour', JSON.stringify(bundle.is24Hour));
+    localStorage.setItem('showSeconds', JSON.stringify(bundle.showSeconds));
+    if (cachedUserInfo) localStorage.setItem('cached_user', JSON.stringify(cachedUserInfo));
+    if (loginMethod) localStorage.setItem('login_method', loginMethod);
+
+    if (hasChromeLocalStorage()) {
+      const payload = {
+        links: bundle.links,
+        tasksByDate: bundle.tasksByDate,
+        currentLocation: bundle.currentLocation,
+        customBg: bundle.customBg,
+        customBgBlur: bundle.customBgBlur,
+        userName: bundle.userName,
+        is24Hour: bundle.is24Hour,
+        showSeconds: bundle.showSeconds
+      };
+      if (cachedUserInfo) payload.cached_user = cachedUserInfo;
+      if (loginMethod) payload.login_method = loginMethod;
+      window.chrome.storage.local.set(payload);
+    }
+  } catch (e) {
+    console.error("Failed to sync state to storage:", e);
+  }
+};
+
+const clearUserStoragePreserveBgCache = () => {
+  try {
+    USER_STORAGE_KEYS.forEach((key) => localStorage.removeItem(key));
+    if (hasChromeLocalStorage()) {
+      window.chrome.storage.local.clear();
+    }
+  } catch (e) {
+    console.error("Failed to clear storage:", e);
+  }
+};
+
+const ensureUserDocument = async (docRef, currentUser, profile = null) => {
+  // Always check server directly first; throws when offline so existing docs are never overwritten
+  const serverSnap = await getDocFromServer(docRef);
+  if (serverSnap.exists()) {
+    return { data: serverSnap.data(), created: false };
+  }
+
+  return runTransaction(db, async (tx) => {
+    const txSnap = await tx.get(docRef);
+    if (txSnap.exists()) {
+      return { data: txSnap.data(), created: false };
+    }
+
+    const todayStr = getTodayStr();
+    const backup = profile?.preserveLocalState ? readLocalGuestBackup() : null;
+    const fallbackName = currentUser.displayName || (currentUser.email ? currentUser.email.split('@')[0] : 'Friend');
+
+    const newData = {
+      links: backup ? backup.links : DEFAULT_LINKS,
+      tasksByDate: backup && Object.keys(backup.tasksByDate).length > 0
+        ? backup.tasksByDate
+        : { [todayStr]: DEFAULT_TASKS },
+      currentLocation: backup ? backup.currentLocation : DEFAULT_LOCATION,
+      customBg: backup ? backup.customBg : null,
+      customBgBlur: backup ? backup.customBgBlur : true,
+      userName: profile?.userName || fallbackName,
+      email: currentUser.email || null,
+      totalTimeSpent: backup ? backup.totalTimeSpent : 0,
+      timeSpentByDate: backup ? backup.timeSpentByDate : { [todayStr]: 0 },
+      loginDates: [todayStr],
+      lastActive: new Date().toISOString(),
+      [`firstLogin_${todayStr}`]: new Date().toISOString(),
+      is24Hour: backup ? backup.is24Hour : false,
+      showSeconds: backup ? backup.showSeconds : true
+    };
+
+    tx.set(docRef, newData);
+    return { data: newData, created: true };
+  });
+};
 
 const MOTIVATIONAL_QUOTES = [
   "The only way to do great work is to love what you do.",
@@ -138,6 +418,56 @@ function SortableTaskItem({ task, editingTaskId, editingTaskText, setEditingTask
   );
 }
 
+/**
+ * Renders the full-screen background image and dark vignette overlays.
+ */
+function BackgroundBackdrop({ imageUrl, isBlurred }) {
+  return (
+    <>
+      <div
+        className="absolute inset-0 bg-cover bg-center transition-all duration-1000 ease-in-out"
+        style={{
+          backgroundImage: `url(${imageUrl})`,
+          filter: isBlurred ? 'blur(3px)' : 'none',
+          transform: isBlurred ? 'scale(1.05)' : 'scale(1)'
+        }}
+      />
+      {/* Rich layered overlay: dark vignette + subtle gradient tint */}
+      <div className="absolute inset-0 bg-gradient-to-b from-black/60 via-black/30 to-black/70" />
+      <div className="absolute inset-0 bg-gradient-to-tr from-blue-950/20 via-transparent to-purple-950/20" />
+    </>
+  );
+}
+
+/**
+ * Password input with an inline show/hide eye toggle button.
+ */
+function PasswordField({ value, onChange, placeholder, required = true }) {
+  const [visible, setVisible] = useState(false);
+
+  return (
+    <div className="relative">
+      <input
+        type={visible ? 'text' : 'password'}
+        value={value}
+        onChange={onChange}
+        placeholder={placeholder}
+        required={required}
+        className="w-full bg-white/5 border border-white/10 rounded-2xl pl-4 pr-11 py-3 text-white placeholder:text-white/30 focus:outline-none focus:border-blue-500/50 transition-colors text-sm"
+      />
+      <button
+        type="button"
+        onClick={() => setVisible((prev) => !prev)}
+        aria-label={visible ? 'Hide password' : 'Show password'}
+        title={visible ? 'Hide password' : 'Show password'}
+        className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-white/40 hover:text-white/80 transition-colors cursor-pointer"
+      >
+        {visible ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+      </button>
+    </div>
+  );
+}
+
 export default function App() {
   const [user, setUser] = useState(() => {
     try {
@@ -176,6 +506,20 @@ export default function App() {
   const [isResending, setIsResending] = useState(false);
   const [isBanned, setIsBanned] = useState(false);
   const [isDeleted, setIsDeleted] = useState(false);
+  const [showMagicLinkModal, setShowMagicLinkModal] = useState(false);
+  const [magicLinkEmail, setMagicLinkEmail] = useState('');
+  const [magicLinkError, setMagicLinkError] = useState('');
+  const [isVerifyingMagicLink, setIsVerifyingMagicLink] = useState(false);
+  const [otpCode, setOtpCode] = useState('');
+  const [otpToken, setOtpToken] = useState('');
+  const [resetCustomToken, setResetCustomToken] = useState('');
+  const [resetPasswordToken, setResetPasswordToken] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [isSendingOtp, setIsSendingOtp] = useState(false);
+  const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
+  const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
+  const [isSendingMagicLink, setIsSendingMagicLink] = useState(false);
 
   const [currentTime, setCurrentTime] = useState(new Date());  
   const [userName, setUserName] = useState(() => {
@@ -263,42 +607,54 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const settingsRef = useRef(null);
   const lastDbData = useRef(null);
+  const lastSyncedUidRef = useRef(null);
+  const pendingSyncRef = useRef(null);
+  const authSessionIdRef = useRef(0);
+  const pendingLoginProfileRef = useRef(null);
   const [isWeatherRefreshing, setIsWeatherRefreshing] = useState(false);
 
-  const isStateEqual = (dbData) => {
-    if (!dbData) return false;
-    if (dbData.userName !== userName) return false;
-    if (dbData.customBg !== customBg) return false;
-    if (dbData.customBgBlur !== customBgBlur) return false;
-    if (dbData.is24Hour !== is24Hour) return false;
-    if (dbData.showSeconds !== showSeconds) return false;
-    
-    if (dbData.currentLocation?.city !== currentLocation?.city ||
-        dbData.currentLocation?.timezone !== currentLocation?.timezone ||
-        dbData.currentLocation?.temp !== currentLocation?.temp ||
-        dbData.currentLocation?.desc !== currentLocation?.desc ||
-        dbData.currentLocation?.icon !== currentLocation?.icon ||
-        dbData.currentLocation?.timezoneOffset !== currentLocation?.timezoneOffset) {
-      return false;
+  const applyUserDataToState = useCallback((normalized) => {
+    setLinks(normalized.links);
+    setTasksByDate(normalized.tasksByDate);
+    setCurrentLocation(normalized.currentLocation);
+    setCustomBg(normalized.customBg);
+    setCustomBgBlur(normalized.customBgBlur);
+    setUserName(normalized.userName);
+    setIs24Hour(normalized.is24Hour);
+    setShowSeconds(normalized.showSeconds);
+  }, []);
+
+  const resetSessionState = useCallback(() => {
+    setLinks(DEFAULT_LINKS);
+    setTasksByDate({});
+    setCurrentLocation(DEFAULT_LOCATION);
+    setCustomBg(null);
+    setCustomBgBlur(true);
+    setUserName('');
+    setIs24Hour(false);
+    setShowSeconds(true);
+    setIsBanned(false);
+    setIsDeleted(false);
+  }, []);
+
+  const flushPendingSync = useCallback(async () => {
+    const pending = pendingSyncRef.current;
+    if (!pending) return;
+    if (lastSyncedUidRef.current !== pending.uid) {
+      pendingSyncRef.current = null;
+      return;
     }
-    
-    const dbLinks = dbData.links || [];
-    if (dbLinks.length !== links.length) return false;
-    for (let i = 0; i < links.length; i++) {
-      if (dbLinks[i].id !== links[i].id ||
-          dbLinks[i].name !== links[i].name ||
-          dbLinks[i].url !== links[i].url ||
-          dbLinks[i].icon !== links[i].icon) {
-        return false;
+
+    pendingSyncRef.current = null;
+    try {
+      await setDoc(doc(db, 'users', pending.uid), pending.payload, { merge: true });
+      if (lastSyncedUidRef.current === pending.uid) {
+        lastDbData.current = pending.payload;
       }
+    } catch (err) {
+      console.error("Failed to sync state to Firestore:", err);
     }
-    
-    const dbTasksJson = JSON.stringify(dbData.tasksByDate || {});
-    const localTasksJson = JSON.stringify(tasksByDate);
-    if (dbTasksJson !== localTasksJson) return false;
-    
-    return true;
-  };
+  }, []);
 
   // --- SERVICE WORKER UPDATE STATES ---
   const {
@@ -428,7 +784,15 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
   const [isSearching, setIsSearching] = useState(false);
-  const [bgImage, setBgImage] = useState('');
+  const [bgImage, setBgImage] = useState(() => {
+    try {
+      const cachedData = localStorage.getItem(CACHED_BG_DATA_KEY);
+      if (cachedData) return cachedData;
+    } catch {
+      // Ignore storage errors and use bundled offline background
+    }
+    return DEFAULT_BG_IMAGE;
+  });
   const [quoteOfTheDay, setQuoteOfTheDay] = useState('');
   const [newTaskText, setNewTaskText] = useState('');
   const [showAddLinkModal, setShowAddLinkModal] = useState(false);
@@ -482,33 +846,64 @@ export default function App() {
 
   // --- MAGIC LINK CATCHER ---
   useEffect(() => {
-    if (isSignInWithEmailLink(auth, window.location.href)) {
-      let savedEmail = window.localStorage.getItem('emailForSignIn');
-      if (!savedEmail) {
-        // If they clicked the link on a different device/browser
-        savedEmail = window.prompt('Please verify your email address to complete sign-in:');
-      }
-      if (savedEmail) {
-        signInWithEmailLink(auth, savedEmail, window.location.href)
-          .then(() => {
-            window.localStorage.removeItem('emailForSignIn');
-            window.history.replaceState(null, '', window.location.pathname); // Cleans up the ugly URL
-          })
-          .catch((err) => setAuthError(err.message.replace("Firebase: ", "")));
-      }
+    if (!isSignInWithEmailLink(auth, window.location.href)) return;
+
+    const savedEmail = window.localStorage.getItem('emailForSignIn');
+    if (!savedEmail) {
+      // Cross-device link: show compact email verification modal
+      setMagicLinkError('');
+      setShowMagicLinkModal(true);
+      return;
     }
+
+    let isCancelled = false;
+    signInWithEmailLink(auth, savedEmail, window.location.href)
+      .then(() => {
+        if (isCancelled) return;
+        window.localStorage.removeItem('emailForSignIn');
+        window.history.replaceState(null, '', window.location.pathname);
+      })
+      .catch((err) => {
+        if (isCancelled) return;
+        const message = err.message ? err.message.replace('Firebase: ', '') : 'Invalid or expired sign-in link.';
+        setAuthError(message);
+        setMagicLinkEmail(savedEmail);
+        setMagicLinkError(message);
+        setShowMagicLinkModal(true);
+      });
+
+    return () => {
+      isCancelled = true;
+    };
   }, []);
+
+  const handleMagicLinkSubmit = async (e) => {
+    e.preventDefault();
+    const trimmed = magicLinkEmail.trim();
+    if (!trimmed) {
+      setMagicLinkError('Please enter your email address.');
+      return;
+    }
+    setMagicLinkError('');
+    setIsVerifyingMagicLink(true);
+    try {
+      await signInWithEmailLink(auth, trimmed, window.location.href);
+      window.localStorage.removeItem('emailForSignIn');
+      window.history.replaceState(null, '', window.location.pathname);
+      setShowMagicLinkModal(false);
+      setMagicLinkEmail('');
+    } catch (err) {
+      const message = err.message ? err.message.replace('Firebase: ', '') : 'Invalid or expired sign-in link.';
+      setMagicLinkError(message);
+    } finally {
+      setIsVerifyingMagicLink(false);
+    }
+  };
 
   // --- RESTORE SETTINGS FROM CHROME STORAGE ON MOUNT ---
   useEffect(() => {
     const restoreFromChrome = async () => {
-      const hasChromeStorage = typeof window !== 'undefined' && 
-        window.location.protocol === 'chrome-extension:' && 
-        window.chrome && 
-        chrome.storage && 
-        chrome.storage.local;
-
-      if (hasChromeStorage) {
+      if (hasChromeLocalStorage()) {
         try {
           const keys = [
             'links',
@@ -522,32 +917,13 @@ export default function App() {
             'cached_user',
             'login_method'
           ];
-          
-          chrome.storage.local.get(keys, (res) => {
-            if (res.userName) {
-              // Restore to localStorage so sync initialized values are populated
-              if (res.links) localStorage.setItem('links', JSON.stringify(res.links));
-              if (res.tasksByDate) localStorage.setItem('tasksByDate', JSON.stringify(res.tasksByDate));
-              if (res.currentLocation) localStorage.setItem('currentLocation', JSON.stringify(res.currentLocation));
-              if (res.customBg) localStorage.setItem('customBg', JSON.stringify(res.customBg));
-              else localStorage.removeItem('customBg');
-              if (res.customBgBlur !== undefined) localStorage.setItem('customBgBlur', JSON.stringify(res.customBgBlur));
-              if (res.userName) localStorage.setItem('userName', JSON.stringify(res.userName));
-              if (res.is24Hour !== undefined) localStorage.setItem('is24Hour', JSON.stringify(res.is24Hour));
-              if (res.showSeconds !== undefined) localStorage.setItem('showSeconds', JSON.stringify(res.showSeconds));
-              if (res.cached_user) localStorage.setItem('cached_user', JSON.stringify(res.cached_user));
-              if (res.login_method) localStorage.setItem('login_method', res.login_method);
 
-              // Update React state
-              setLinks(res.links || DEFAULT_LINKS);
-              setTasksByDate(res.tasksByDate || {});
-              setCurrentLocation(res.currentLocation || { city: "Barrackpore", timezone: "Asia/Kolkata", temp: "28°C", desc: "Partly Cloudy", icon: null });
-              setCustomBg(res.customBg || null);
-              setCustomBgBlur(res.customBgBlur !== undefined ? res.customBgBlur : true);
-              setUserName(res.userName);
-              setIs24Hour(res.is24Hour !== undefined ? res.is24Hour : false);
-              setShowSeconds(res.showSeconds !== undefined ? res.showSeconds : true);
-              
+          window.chrome.storage.local.get(keys, (res) => {
+            if (res.userName) {
+              const restoredBundle = normalizeUserDocData(res, res.cached_user || null);
+              persistUserBundleToStorage(restoredBundle, res.cached_user || null, res.login_method || null);
+              applyUserDataToState(restoredBundle);
+
               if (res.cached_user) {
                 setUser(res.cached_user);
                 setAuthLoading(false);
@@ -564,442 +940,259 @@ export default function App() {
       }
     };
     restoreFromChrome();
-  }, []);
+  }, [applyUserDataToState]);
 
   useEffect(() => {
     if (!isRestored) return;
 
+    let isMounted = true;
     let unsubscribeSnapshot = null;
 
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
-      setUser(currentUser);
-      
+      const sessionId = ++authSessionIdRef.current;
+      const isStale = () => !isMounted || sessionId !== authSessionIdRef.current;
+
       if (unsubscribeSnapshot) {
         unsubscribeSnapshot();
         unsubscribeSnapshot = null;
       }
 
-      if (currentUser) {
-        // Set login method in storage based on user type
-        let method = 'guest';
-        if (currentUser.email) {
-          const isGoogle = currentUser.providerData.some(p => p.providerId === 'google.com');
-          method = isGoogle ? 'google' : 'email';
-        } else {
-          const cachedMethod = localStorage.getItem('login_method');
-          if (cachedMethod === 'named_guest' || cachedMethod === 'guest') {
-            method = cachedMethod;
-          } else {
-            method = (currentUser.displayName && currentUser.displayName !== 'Guest') ? 'named_guest' : 'guest';
-          }
-        }
-        localStorage.setItem('login_method', method);
-        if (typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:' && window.chrome && chrome.storage && chrome.storage.local) {
-          chrome.storage.local.set({ login_method: method });
-        }
-
-        try {
-          const docRef = doc(db, 'users', currentUser.uid);
-          
-          unsubscribeSnapshot = onSnapshot(docRef, async (docSnap) => {
-            if (docSnap.exists()) {
-              const data = docSnap.data();
-              
-              if (data.disabled) {
-                setIsBanned(true);
-                setIsDataLoaded(true);
-                setAuthLoading(false);
-                return;
-              } else {
-                setIsBanned(false);
-              }
-
-              if (data.deleted) {
-                setIsDeleted(true);
-                setIsDataLoaded(true);
-                setAuthLoading(false);
-                return;
-              } else {
-                setIsDeleted(false);
-              }
-
-              if (data.links) {
-                setLinks(data.links);
-                localStorage.setItem('links', JSON.stringify(data.links));
-              }
-              if (data.tasksByDate) {
-                setTasksByDate(data.tasksByDate);
-                localStorage.setItem('tasksByDate', JSON.stringify(data.tasksByDate));
-              } else if (data.tasks) {
-                const migratedTasks = { [getTodayStr()]: data.tasks };
-                setTasksByDate(migratedTasks);
-                localStorage.setItem('tasksByDate', JSON.stringify(migratedTasks));
-              }
-              if (data.currentLocation) {
-                setCurrentLocation(data.currentLocation);
-                localStorage.setItem('currentLocation', JSON.stringify(data.currentLocation));
-              }
-              if (data.customBg) {
-                setCustomBg(data.customBg);
-                localStorage.setItem('customBg', JSON.stringify(data.customBg));
-              } else {
-                setCustomBg(null);
-                localStorage.removeItem('customBg');
-              }
-              if (data.customBgBlur !== undefined) {
-                setCustomBgBlur(data.customBgBlur);
-                localStorage.setItem('customBgBlur', JSON.stringify(data.customBgBlur));
-              }
-              if (data.userName) {
-                setUserName(data.userName);
-                localStorage.setItem('userName', JSON.stringify(data.userName));
-              }
-              if (data.is24Hour !== undefined) {
-                setIs24Hour(data.is24Hour);
-                localStorage.setItem('is24Hour', JSON.stringify(data.is24Hour));
-              }
-              if (data.showSeconds !== undefined) {
-                setShowSeconds(data.showSeconds);
-                localStorage.setItem('showSeconds', JSON.stringify(data.showSeconds));
-              }
-              // Set the ref to store this snapshot data immediately
-              lastDbData.current = data;
-              const cachedUserInfo = {
-                uid: currentUser.uid,
-                email: currentUser.email,
-                displayName: currentUser.displayName
-              };
-              localStorage.setItem('cached_user', JSON.stringify(cachedUserInfo));
-              if (typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:' && window.chrome && chrome.storage && chrome.storage.local) {
-                chrome.storage.local.set({ cached_user: cachedUserInfo });
-              }
-              setIsDataLoaded(true);
-            } else {
-              const todayStr = getTodayStr();
-              
-              // Load any existing settings we can find in memory or local storage, falling back to defaults if empty
-              const initialLinks = (links && links.length > 0) ? links : DEFAULT_LINKS;
-              
-              const defaultTasks = [
-                { id: 1, text: 'Review project proposals', completed: false },
-                { id: 2, text: 'Reply to emails', completed: true },
-              ];
-              const initialTasks = (tasksByDate && Object.keys(tasksByDate).length > 0) ? tasksByDate : { [todayStr]: defaultTasks };
-              
-              const initialLocation = currentLocation || { city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' };
-              const initialName = userName || currentUser.displayName || (currentUser.email ? currentUser.email.split('@')[0] : 'Friend');
-              const initialCustomBg = customBg || null;
-              const initialCustomBgBlur = customBgBlur !== undefined ? customBgBlur : true;
-              const initialIs24Hour = is24Hour !== undefined ? is24Hour : false;
-              const initialShowSeconds = showSeconds !== undefined ? showSeconds : true;
-              
-              // Get time spent locally if any was tracked
-              const localTotalTime = (() => {
-                try {
-                  const cached = localStorage.getItem('totalTimeSpent');
-                  return cached ? parseInt(cached, 10) : 0;
-                } catch {
-                  return 0;
-                }
-              })();
-              const localTimeSpentByDate = (() => {
-                try {
-                  const cached = localStorage.getItem('timeSpentByDate');
-                  return cached ? JSON.parse(cached) : { [todayStr]: 0 };
-                } catch {
-                  return { [todayStr]: 0 };
-                }
-              })();
-
-              const defaultData = {
-                links: initialLinks,
-                tasksByDate: initialTasks, 
-                currentLocation: initialLocation,
-                customBg: initialCustomBg,
-                customBgBlur: initialCustomBgBlur,
-                userName: initialName,
-                email: currentUser.email,
-                totalTimeSpent: localTotalTime,
-                timeSpentByDate: localTimeSpentByDate,
-                loginDates: [todayStr],
-                lastActive: new Date().toISOString(),
-                [`firstLogin_${todayStr}`]: new Date().toISOString(),
-                is24Hour: initialIs24Hour,
-                showSeconds: initialShowSeconds
-              };
-
-              lastDbData.current = defaultData;
-              await setDoc(docRef, defaultData);
-              
-              setTasksByDate(initialTasks);
-              setUserName(initialName);
-
-              localStorage.setItem('links', JSON.stringify(initialLinks));
-              localStorage.setItem('tasksByDate', JSON.stringify(initialTasks));
-              localStorage.setItem('currentLocation', JSON.stringify(initialLocation));
-              if (initialCustomBg) {
-                localStorage.setItem('customBg', JSON.stringify(initialCustomBg));
-              } else {
-                localStorage.removeItem('customBg');
-              }
-              localStorage.setItem('userName', JSON.stringify(initialName));
-              localStorage.setItem('is24Hour', JSON.stringify(initialIs24Hour));
-              localStorage.setItem('showSeconds', JSON.stringify(initialShowSeconds));
-              
-              const cachedUserInfo = {
-                uid: currentUser.uid,
-                email: currentUser.email,
-                displayName: currentUser.displayName
-              };
-              localStorage.setItem('cached_user', JSON.stringify(cachedUserInfo));
-              if (typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:' && window.chrome && chrome.storage && chrome.storage.local) {
-                chrome.storage.local.set({ cached_user: cachedUserInfo });
-              }
-              setIsDataLoaded(true);
-            }
-            setAuthLoading(false);
-          }, (err) => {
-            console.error("Real-time listener failed:", err);
-          });
-
-          // --- ANALYTICS: Instant Login Record ---
-          try {
-            await updateDoc(docRef, {
-              loginDates: arrayUnion(getTodayStr()),
-              lastActive: new Date().toISOString()
-            });
-          } catch (e) {
-            console.error("Failed to record instant login", e);
-          }
-
-          // --- ANALYTICS: Record FIRST login of the day ---
-          const todayStr = getTodayStr();
-          try {
-            const freshSnap = await getDoc(docRef); 
-            if (freshSnap.exists()) {
-              const freshData = freshSnap.data();
-              const updates = { 
-                loginDates: arrayUnion(todayStr),
-                lastActive: new Date().toISOString()
-              };
-              if (!freshData[`firstLogin_${todayStr}`]) {
-                updates[`firstLogin_${todayStr}`] = new Date().toISOString();
-              }
-              await updateDoc(docRef, updates);
-            }
-          } catch (e) {
-            console.error("Failed to record login data", e);
-          }
-        } catch (error) {
-          console.error("Error loading cloud data:", error);
-        }
-      } else {
-        setIsBanned(false);
-        setIsDeleted(false);
+      if (!currentUser) {
+        setUser(null);
         setIsDataLoaded(false);
-        
-        // Check if they were a guest user
-        const cachedUser = (() => {
-          try {
-            const cached = localStorage.getItem('cached_user');
-            return cached ? JSON.parse(cached) : null;
-          } catch {
-            return null;
-          }
-        })();
-        
+        lastDbData.current = null;
+        lastSyncedUidRef.current = null;
+        pendingSyncRef.current = null;
+
+        const cachedUser = safeJsonParse(localStorage.getItem('cached_user'), null);
         const cachedMethod = localStorage.getItem('login_method');
-        const cachedName = (() => {
-          try {
-            const cached = localStorage.getItem('userName');
-            return cached ? JSON.parse(cached) : '';
-          } catch {
-            return '';
-          }
-        })();
+        const cachedName = safeJsonParse(localStorage.getItem('userName'), '');
+        const isUnlinkedGuest =
+          (cachedMethod === 'guest' || cachedMethod === 'named_guest') &&
+          cachedUser &&
+          !cachedUser.email;
 
-        if ((cachedMethod === 'guest' || cachedMethod === 'named_guest' || (cachedUser && !cachedUser.email)) && cachedName) {
-          // Auto-sign in anonymously as guest to restore the session!
+        if (isUnlinkedGuest && cachedName) {
           setAuthLoading(true);
-          signInAnonymously(auth).then(async (userCredential) => {
-            const docRef = doc(db, 'users', userCredential.user.uid);
-            
-            // Read local settings
-            const localLinks = (() => {
-              try {
-                const cached = localStorage.getItem('links');
-                return cached ? JSON.parse(cached) : DEFAULT_LINKS;
-              } catch {
-                return DEFAULT_LINKS;
-              }
-            })();
-            const localTasks = (() => {
-              try {
-                const cached = localStorage.getItem('tasksByDate');
-                return cached ? JSON.parse(cached) : {};
-              } catch {
-                return {};
-              }
-            })();
-            const localLoc = (() => {
-              try {
-                const cached = localStorage.getItem('currentLocation');
-                return cached ? JSON.parse(cached) : { city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' };
-              } catch {
-                return { city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' };
-              }
-            })();
-            const localBg = (() => {
-              try {
-                const cached = localStorage.getItem('customBg');
-                return cached ? JSON.parse(cached) : null;
-              } catch {
-                return null;
-              }
-            })();
-            const localBgBlur = (() => {
-              try {
-                const cached = localStorage.getItem('customBgBlur');
-                return cached ? JSON.parse(cached) : true;
-              } catch {
-                return true;
-              }
-            })();
-            const local24 = (() => {
-              try {
-                const cached = localStorage.getItem('is24Hour');
-                return cached ? JSON.parse(cached) : false;
-              } catch {
-                return false;
-              }
-            })();
-            const localSec = (() => {
-              try {
-                const cached = localStorage.getItem('showSeconds');
-                return cached ? JSON.parse(cached) : true;
-              } catch {
-                return true;
-              }
-            })();
-
-            const todayStr = getTodayStr();
-            const payload = {
-              links: localLinks,
-              tasksByDate: localTasks,
-              currentLocation: localLoc,
-              customBg: localBg,
-              customBgBlur: localBgBlur,
-              userName: cachedName,
-              email: null,
-              is24Hour: local24,
-              showSeconds: localSec,
-              lastActive: new Date().toISOString(),
-              [`firstLogin_${todayStr}`]: new Date().toISOString()
-            };
-
-            lastDbData.current = payload;
-            await setDoc(docRef, payload);
-
-            const cachedUserInfo = {
-              uid: userCredential.user.uid,
-              email: null,
-              displayName: cachedName
-            };
-
-            localStorage.setItem('cached_user', JSON.stringify(cachedUserInfo));
-            localStorage.setItem('login_method', cachedMethod || (cachedName === 'Guest' ? 'guest' : 'named_guest'));
-            
-            if (typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:' && window.chrome && chrome.storage && chrome.storage.local) {
-              chrome.storage.local.set({
-                cached_user: cachedUserInfo,
-                login_method: cachedMethod || (cachedName === 'Guest' ? 'guest' : 'named_guest')
-              });
-            }
-
-            setUser(userCredential.user);
-            setIsDataLoaded(true);
-            setAuthLoading(false);
-          }).catch((err) => {
+          pendingLoginProfileRef.current = {
+            userName: cachedName,
+            method: cachedMethod,
+            preserveLocalState: true
+          };
+          signInAnonymously(auth).catch((err) => {
             console.error("Auto guest login failed:", err);
-            localStorage.clear();
-            if (typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:' && window.chrome && chrome.storage && chrome.storage.local) {
-              chrome.storage.local.clear();
+            pendingLoginProfileRef.current = null;
+            if (!isStale()) {
+              clearUserStoragePreserveBgCache();
+              resetSessionState();
+              setAuthLoading(false);
             }
-            setUser(null);
-            setAuthLoading(false);
           });
         } else {
-          setUser(null);
+          resetSessionState();
+          setAuthLoading(false);
+        }
+        return;
+      }
+
+      const cachedUser = safeJsonParse(localStorage.getItem('cached_user'), null);
+      const cachedUid = cachedUser?.uid || null;
+      const switchedAccounts =
+        (lastSyncedUidRef.current && lastSyncedUidRef.current !== currentUser.uid) ||
+        (cachedUid && cachedUid !== currentUser.uid);
+
+      // Immediately halt Firestore writes until this exact UID's server document loads
+      setIsDataLoaded(false);
+      lastDbData.current = null;
+      pendingSyncRef.current = null;
+      if (switchedAccounts) {
+        lastSyncedUidRef.current = null;
+        resetSessionState();
+        setAuthLoading(true);
+      }
+
+      setUser(currentUser);
+
+      const pendingProfile = pendingLoginProfileRef.current;
+      pendingLoginProfileRef.current = null;
+      const method = pendingProfile?.method || resolveLoginMethod(currentUser);
+      localStorage.setItem('login_method', method);
+      if (hasChromeLocalStorage()) {
+        window.chrome.storage.local.set({ login_method: method });
+      }
+
+      const docRef = doc(db, 'users', currentUser.uid);
+
+      try {
+        const { data, created } = await ensureUserDocument(docRef, currentUser, pendingProfile);
+        if (isStale()) return;
+
+        if (data.disabled) {
+          setIsBanned(true);
+          setIsDeleted(false);
+          setIsDataLoaded(true);
+          setAuthLoading(false);
+        } else if (data.deleted) {
+          setIsBanned(false);
+          setIsDeleted(true);
+          setIsDataLoaded(true);
+          setAuthLoading(false);
+        } else {
+          setIsBanned(false);
+          setIsDeleted(false);
+          const normalized = normalizeUserDocData(data, currentUser);
+          const cachedUserInfo = {
+            uid: currentUser.uid,
+            email: currentUser.email || null,
+            displayName: currentUser.displayName || normalized.userName || null
+          };
+          applyUserDataToState(normalized);
+          lastDbData.current = normalized;
+          lastSyncedUidRef.current = currentUser.uid;
+          persistUserBundleToStorage(normalized, cachedUserInfo, method);
+          setIsDataLoaded(true);
+          setAuthLoading(false);
+        }
+
+        if (!created) {
+          const todayStr = getTodayStr();
+          const updates = {
+            loginDates: arrayUnion(todayStr),
+            lastActive: new Date().toISOString()
+          };
+          if (!data[`firstLogin_${todayStr}`]) {
+            updates[`firstLogin_${todayStr}`] = new Date().toISOString();
+          }
+          updateDoc(docRef, updates).catch((e) => console.error("Failed to record login data", e));
+        }
+      } catch (err) {
+        console.warn("Could not verify user doc from server (possibly offline):", err);
+        if (isStale()) return;
+        if (cachedUid && cachedUid === currentUser.uid) {
           setAuthLoading(false);
         }
       }
+
+      if (isStale()) return;
+
+      // Realtime listener only applies existing docs; never overwrites missing docs with defaults
+      unsubscribeSnapshot = onSnapshot(docRef, (docSnap) => {
+        if (isStale() || !docSnap.exists()) return;
+        const data = docSnap.data();
+
+        if (data.disabled) {
+          setIsBanned(true);
+          setIsDeleted(false);
+          setIsDataLoaded(true);
+          setAuthLoading(false);
+          return;
+        }
+        setIsBanned(false);
+
+        if (data.deleted) {
+          setIsDeleted(true);
+          setIsDataLoaded(true);
+          setAuthLoading(false);
+          return;
+        }
+        setIsDeleted(false);
+
+        // Preserve unsaved local edits while debounced Firestore write is pending
+        if (pendingSyncRef.current?.uid === currentUser.uid) {
+          return;
+        }
+
+        const normalized = normalizeUserDocData(data, currentUser);
+        const cachedUserInfo = {
+          uid: currentUser.uid,
+          email: currentUser.email || null,
+          displayName: currentUser.displayName || normalized.userName || null
+        };
+        applyUserDataToState(normalized);
+        lastDbData.current = normalized;
+        lastSyncedUidRef.current = currentUser.uid;
+        persistUserBundleToStorage(normalized, cachedUserInfo, method);
+        setIsDataLoaded(true);
+        setAuthLoading(false);
+      }, (err) => {
+        console.error("Real-time listener failed:", err);
+      });
     });
 
     return () => {
+      isMounted = false;
       unsubscribe();
       if (unsubscribeSnapshot) unsubscribeSnapshot();
     };
-  }, [isRestored]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isRestored, applyUserDataToState, resetSessionState]);
 
   // --- Sync local state changes to localStorage and chrome.storage.local ---
   useEffect(() => {
-    if (!user || !isDataLoaded) return;
-    try {
-      localStorage.setItem('links', JSON.stringify(links));
-      localStorage.setItem('tasksByDate', JSON.stringify(tasksByDate));
-      localStorage.setItem('currentLocation', JSON.stringify(currentLocation));
-      localStorage.setItem('customBg', JSON.stringify(customBg));
-      localStorage.setItem('customBgBlur', JSON.stringify(customBgBlur));
-      localStorage.setItem('userName', JSON.stringify(userName));
-      localStorage.setItem('is24Hour', JSON.stringify(is24Hour));
-      localStorage.setItem('showSeconds', JSON.stringify(showSeconds));
-
-      if (typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:' && window.chrome && chrome.storage && chrome.storage.local) {
-        chrome.storage.local.set({
-          links,
-          tasksByDate,
-          currentLocation,
-          customBg,
-          customBgBlur,
-          userName,
-          is24Hour,
-          showSeconds
-        });
-      }
-    } catch (e) {
-      console.error("Failed to sync state to storage:", e);
-    }
+    if (!user || !isDataLoaded || lastSyncedUidRef.current !== user.uid) return;
+    persistUserBundleToStorage({
+      links,
+      tasksByDate,
+      currentLocation,
+      customBg,
+      customBgBlur,
+      userName,
+      is24Hour,
+      showSeconds
+    });
   }, [links, tasksByDate, currentLocation, customBg, customBgBlur, userName, user, isDataLoaded, is24Hour, showSeconds]);
 
-  // Debounced Firestore sync — waits 1.5s after last change before writing
+  // Debounced Firestore sync — only writes after server doc is verified for this exact UID
   useEffect(() => {
-    if (!user || !isDataLoaded) return;
-    
-    // Do not sync if current state is equal to what is already on Firestore
-    if (lastDbData.current && isStateEqual(lastDbData.current)) {
+    if (!user || !isDataLoaded || lastSyncedUidRef.current !== user.uid) return;
+
+    const localState = {
+      links,
+      tasksByDate,
+      currentLocation,
+      customBg,
+      customBgBlur,
+      userName,
+      is24Hour,
+      showSeconds
+    };
+
+    if (lastDbData.current && areUserStatesEqual(lastDbData.current, localState)) {
+      pendingSyncRef.current = null;
       return;
     }
 
-    const timer = setTimeout(() => {
-      const payload = {
-        links,
-        tasksByDate,
-        currentLocation,
-        customBg,
-        customBgBlur,
-        userName,
-        email: user.email,
-        is24Hour,
-        showSeconds
-      };
-      
-      // Update our ref immediately to prevent redundant loops
-      lastDbData.current = payload;
+    pendingSyncRef.current = {
+      uid: user.uid,
+      payload: {
+        ...localState,
+        email: user.email || null
+      }
+    };
 
-      setDoc(doc(db, 'users', user.uid), payload, { merge: true });
-    }, 1500);
+    const timer = setTimeout(() => {
+      flushPendingSync();
+    }, 1000);
     return () => clearTimeout(timer);
-  }, [links, tasksByDate, currentLocation, customBg, customBgBlur, userName, user, isDataLoaded, is24Hour, showSeconds]);
+  }, [links, tasksByDate, currentLocation, customBg, customBgBlur, userName, user, isDataLoaded, is24Hour, showSeconds, flushPendingSync]);
+
+  // Flush pending Firestore changes when closing or hiding the tab
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingSync();
+      }
+    };
+    const handlePageHide = () => {
+      flushPendingSync();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [flushPendingSync]);
 
   // --- Fetch client IP once and log to Firestore ---
   useEffect(() => {
@@ -1042,9 +1235,30 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let isCancelled = false;
+
+    const testImage = (url, timeoutMs = 6000) => {
+      return new Promise((resolve) => {
+        const img = new Image();
+        let settled = false;
+        const finish = (ok) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          img.onload = null;
+          img.onerror = null;
+          resolve(ok);
+        };
+        const timer = setTimeout(() => finish(false), timeoutMs);
+        img.onload = () => finish(true);
+        img.onerror = () => finish(false);
+        img.src = url;
+      });
+    };
+
     const fetchAndSetBackground = async () => {
       let hour;
-      
+
       try {
         // 1. Clean Time Math (Exactly the same as your working clock!)
         if (currentLocation.timezoneOffset !== undefined) {
@@ -1054,7 +1268,7 @@ export default function App() {
         } else {
           hour = new Date().getHours();
         }
-      } catch (e) {
+      } catch {
         hour = new Date().getHours();
       }
 
@@ -1065,75 +1279,70 @@ export default function App() {
       else if (hour >= 17 && hour < 21) { setGreeting('Good Evening'); currentPeriod = 'evening'; }
       else { setGreeting('Good Night'); currentPeriod = 'night'; }
 
-      // 3. Fetch image safely with fallback logic
-      if (!customBg) {
-        let activeArray = DYNAMIC_BACKGROUNDS[currentPeriod]; 
-        let defaultImage = '';
-        
-        try {
-          const docRef = doc(db, "globalConfig", "settings");
-          const docSnap = await getDoc(docRef);
-          
-          if (docSnap.exists()) {
-            const data = docSnap.data();
-            if (data[`${currentPeriod}Images`]) {
-              const cloudArray = data[`${currentPeriod}Images`];
-              if (cloudArray.length > 0) activeArray = cloudArray;
-            }
-            // Get the default image for this time period
-            const defaultKey = `default${currentPeriod.charAt(0).toUpperCase() + currentPeriod.slice(1)}`;
-            defaultImage = data[defaultKey] || '';
+      // 3. Fetch image safely in background; keep cached/bundled image visible if slow or offline
+      if (customBg) return;
+
+      let activeArray = DYNAMIC_BACKGROUNDS[currentPeriod];
+      let defaultImage = '';
+
+      try {
+        const docRef = doc(db, "globalConfig", "settings");
+        const docSnap = await Promise.race([
+          getDoc(docRef),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Cloud config timeout')), 4000))
+        ]);
+
+        if (docSnap.exists()) {
+          const data = docSnap.data();
+          if (data[`${currentPeriod}Images`]) {
+            const cloudArray = data[`${currentPeriod}Images`];
+            if (cloudArray.length > 0) activeArray = cloudArray;
           }
-        } catch (err) {
-          console.warn("Could not fetch cloud images, using defaults.");
+          // Get the default image for this time period
+          const defaultKey = `default${currentPeriod.charAt(0).toUpperCase() + currentPeriod.slice(1)}`;
+          defaultImage = data[defaultKey] || '';
         }
+      } catch {
+        console.warn("Could not fetch cloud images, using defaults.");
+      }
 
-        const dayIndex = Math.floor(Date.now() / 86400000);
-        const selectedImage = activeArray[dayIndex % activeArray.length];
-        
-        // Test if the selected image loads
-        const testImage = (url) => {
-          return new Promise((resolve) => {
-            const img = new Image();
-            img.onload = () => resolve(true);
-            img.onerror = () => resolve(false);
-            img.src = url;
-          });
-        };
+      if (isCancelled) return;
 
-        // Try selected image first
-        const selectedWorks = await testImage(selectedImage);
-        if (selectedWorks) {
-          setBgImage(selectedImage);
+      const dayIndex = Math.floor(Date.now() / 86400000);
+      const selectedImage = activeArray[dayIndex % activeArray.length];
+      const candidates = [...new Set([selectedImage, defaultImage, ...activeArray].filter(Boolean))];
+
+      for (const url of candidates) {
+        const works = await testImage(url);
+        if (isCancelled) return;
+        if (works) {
+          setBgImage(url);
+          // Cache a compressed offline copy only when the active URL changes
+          try {
+            const prevCachedUrl = localStorage.getItem(CACHED_BG_URL_KEY);
+            const hasCachedData = Boolean(localStorage.getItem(CACHED_BG_DATA_KEY));
+            if (prevCachedUrl !== url || !hasCachedData) {
+              const dataUrl = await cacheRemoteImage(url);
+              if (dataUrl && !isCancelled) {
+                localStorage.setItem(CACHED_BG_URL_KEY, url);
+                localStorage.setItem(CACHED_BG_DATA_KEY, dataUrl);
+              }
+            }
+          } catch {
+            // Ignore storage quota errors; bundled DEFAULT_BG_IMAGE remains available
+          }
           return;
         }
-
-        // If selected image fails, try default image
-        if (defaultImage) {
-          const defaultWorks = await testImage(defaultImage);
-          if (defaultWorks) {
-            setBgImage(defaultImage);
-            return;
-          }
-        }
-
-        // If both fail, find any working image from the array
-        for (const url of activeArray) {
-          if (url === selectedImage) continue; // Already tested
-          const works = await testImage(url);
-          if (works) {
-            setBgImage(url);
-            return;
-          }
-        }
-
-        // Last resort: use the selected image anyway (browser will handle the error)
-        setBgImage(selectedImage);
       }
+      // Keep the existing cached/bundled fallback image if all remote candidates fail
     };
-    
+
     fetchAndSetBackground();
-    
+
+    return () => {
+      isCancelled = true;
+    };
+
     // ⚠️ CRITICAL FIX: Removed `currentTime` from this array so it doesn't spam Firebase!
   }, [currentLocation.timezoneOffset, customBg]);
 
@@ -1205,141 +1414,26 @@ export default function App() {
     return () => clearTimeout(timeoutId);
   }, [searchQuery]);
 
-  const handleGuestLogin = async () => {
+  const signInGuestSession = async (name, method, errorLabel) => {
     setAuthError('');
     setAuthLoading(true);
+    pendingLoginProfileRef.current = {
+      userName: name,
+      method,
+      preserveLocalState: false
+    };
     try {
-      const userCredential = await signInAnonymously(auth);
-      const docRef = doc(db, 'users', userCredential.user.uid);
-      const docSnap = await getDoc(docRef);
-      const todayStr = getTodayStr();
-
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-        
-        // Restore local state from existing database document
-        setLinks(data.links || DEFAULT_LINKS);
-        setTasksByDate(data.tasksByDate || {});
-        setCurrentLocation(data.currentLocation || { city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' });
-        setCustomBg(data.customBg || null);
-        setCustomBgBlur(data.customBgBlur !== undefined ? data.customBgBlur : true);
-        setUserName(data.userName || 'Guest');
-        setIs24Hour(data.is24Hour !== undefined ? data.is24Hour : false);
-        setShowSeconds(data.showSeconds !== undefined ? data.showSeconds : true);
-        
-        lastDbData.current = data;
-
-        localStorage.setItem('links', JSON.stringify(data.links || DEFAULT_LINKS));
-        localStorage.setItem('tasksByDate', JSON.stringify(data.tasksByDate || {}));
-        localStorage.setItem('currentLocation', JSON.stringify(data.currentLocation || { city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' }));
-        if (data.customBg) localStorage.setItem('customBg', JSON.stringify(data.customBg));
-        else localStorage.removeItem('customBg');
-        localStorage.setItem('userName', JSON.stringify(data.userName || 'Guest'));
-        localStorage.setItem('is24Hour', JSON.stringify(data.is24Hour !== undefined ? data.is24Hour : false));
-        localStorage.setItem('showSeconds', JSON.stringify(data.showSeconds !== undefined ? data.showSeconds : true));
-
-        const cachedUserInfo = {
-          uid: userCredential.user.uid,
-          email: null,
-          displayName: data.userName || 'Guest'
-        };
-
-        localStorage.setItem('cached_user', JSON.stringify(cachedUserInfo));
-        localStorage.setItem('login_method', 'guest');
-        
-        if (typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:' && window.chrome && chrome.storage && chrome.storage.local) {
-          chrome.storage.local.set({
-            links: data.links || DEFAULT_LINKS,
-            tasksByDate: data.tasksByDate || {},
-            currentLocation: data.currentLocation || { city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' },
-            customBg: data.customBg || null,
-            customBgBlur: data.customBgBlur !== undefined ? data.customBgBlur : true,
-            userName: data.userName || 'Guest',
-            is24Hour: data.is24Hour !== undefined ? data.is24Hour : false,
-            showSeconds: data.showSeconds !== undefined ? data.showSeconds : true,
-            cached_user: cachedUserInfo,
-            login_method: 'guest'
-          });
-        }
-
-        // Record instant login to database metrics
-        try {
-          await updateDoc(docRef, {
-            loginDates: arrayUnion(todayStr),
-            lastActive: new Date().toISOString()
-          });
-        } catch (e) {
-          console.error("Failed to log guest instant login:", e);
-        }
-
-        setIsDataLoaded(true);
-      } else {
-        // If document doesn't exist, create it with default data
-        const defaultTasks = [
-          { id: 1, text: 'Review project proposals', completed: false },
-          { id: 2, text: 'Reply to emails', completed: true },
-        ];
-        
-        const payload = {
-          links: DEFAULT_LINKS,
-          tasksByDate: { [todayStr]: defaultTasks }, 
-          currentLocation: { city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' },
-          customBg: null,
-          userName: 'Guest',
-          email: null,
-          totalTimeSpent: 0,
-          timeSpentByDate: { [todayStr]: 0 },
-          loginDates: [todayStr],
-          lastActive: new Date().toISOString(),
-          [`firstLogin_${todayStr}`]: new Date().toISOString()
-        };
-
-        lastDbData.current = payload;
-        await setDoc(docRef, payload);
-
-        setUserName('Guest');
-        setTasksByDate({ [todayStr]: defaultTasks });
-        setLinks(DEFAULT_LINKS);
-        setCustomBg(null);
-
-        const cachedUserInfo = {
-          uid: userCredential.user.uid,
-          email: null,
-          displayName: 'Guest'
-        };
-
-        localStorage.setItem('links', JSON.stringify(DEFAULT_LINKS));
-        localStorage.setItem('tasksByDate', JSON.stringify({ [todayStr]: defaultTasks }));
-        localStorage.setItem('currentLocation', JSON.stringify({ city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' }));
-        localStorage.removeItem('customBg');
-        localStorage.setItem('userName', JSON.stringify('Guest'));
-        localStorage.setItem('is24Hour', JSON.stringify(false));
-        localStorage.setItem('showSeconds', JSON.stringify(true));
-        localStorage.setItem('cached_user', JSON.stringify(cachedUserInfo));
-        localStorage.setItem('login_method', 'guest');
-        
-        if (typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:' && window.chrome && chrome.storage && chrome.storage.local) {
-          chrome.storage.local.set({
-            links: DEFAULT_LINKS,
-            tasksByDate: { [todayStr]: defaultTasks },
-            currentLocation: { city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' },
-            customBg: null,
-            userName: 'Guest',
-            is24Hour: false,
-            showSeconds: true,
-            cached_user: cachedUserInfo,
-            login_method: 'guest'
-          });
-        }
-        setIsDataLoaded(true);
-      }
+      await signInAnonymously(auth);
+      // onAuthStateChanged atomically verifies or initializes the user document
     } catch (err) {
+      pendingLoginProfileRef.current = null;
       console.error(err);
-      setAuthError("Failed to continue as guest: " + err.message);
-    } finally {
+      setAuthError(`${errorLabel}: ${err.message}`);
       setAuthLoading(false);
     }
   };
+
+  const handleGuestLogin = () => signInGuestSession('Guest', 'guest', 'Failed to continue as guest');
 
   const handleNamedLogin = async (e) => {
     e.preventDefault();
@@ -1347,139 +1441,29 @@ export default function App() {
       setAuthError("Please enter your name.");
       return;
     }
-    setAuthError('');
-    setAuthLoading(true);
-    try {
-      const name = typedName.trim();
-      const userCredential = await signInAnonymously(auth);
-      const docRef = doc(db, 'users', userCredential.user.uid);
-      const docSnap = await getDoc(docRef);
-      const todayStr = getTodayStr();
+    await signInGuestSession(typedName.trim(), 'named_guest', 'Failed to get started');
+  };
 
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-        
-        // Restore local state from existing database document
-        setLinks(data.links || DEFAULT_LINKS);
-        setTasksByDate(data.tasksByDate || {});
-        setCurrentLocation(data.currentLocation || { city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' });
-        setCustomBg(data.customBg || null);
-        setCustomBgBlur(data.customBgBlur !== undefined ? data.customBgBlur : true);
-        setUserName(data.userName || name);
-        setIs24Hour(data.is24Hour !== undefined ? data.is24Hour : false);
-        setShowSeconds(data.showSeconds !== undefined ? data.showSeconds : true);
-        
-        lastDbData.current = data;
-
-        localStorage.setItem('links', JSON.stringify(data.links || DEFAULT_LINKS));
-        localStorage.setItem('tasksByDate', JSON.stringify(data.tasksByDate || {}));
-        localStorage.setItem('currentLocation', JSON.stringify(data.currentLocation || { city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' }));
-        if (data.customBg) localStorage.setItem('customBg', JSON.stringify(data.customBg));
-        else localStorage.removeItem('customBg');
-        localStorage.setItem('userName', JSON.stringify(data.userName || name));
-        localStorage.setItem('is24Hour', JSON.stringify(data.is24Hour !== undefined ? data.is24Hour : false));
-        localStorage.setItem('showSeconds', JSON.stringify(data.showSeconds !== undefined ? data.showSeconds : true));
-
-        const cachedUserInfo = {
-          uid: userCredential.user.uid,
-          email: null,
-          displayName: data.userName || name
-        };
-
-        localStorage.setItem('cached_user', JSON.stringify(cachedUserInfo));
-        localStorage.setItem('login_method', 'named_guest');
-        
-        if (typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:' && window.chrome && chrome.storage && chrome.storage.local) {
-          chrome.storage.local.set({
-            links: data.links || DEFAULT_LINKS,
-            tasksByDate: data.tasksByDate || {},
-            currentLocation: data.currentLocation || { city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' },
-            customBg: data.customBg || null,
-            customBgBlur: data.customBgBlur !== undefined ? data.customBgBlur : true,
-            userName: data.userName || name,
-            is24Hour: data.is24Hour !== undefined ? data.is24Hour : false,
-            showSeconds: data.showSeconds !== undefined ? data.showSeconds : true,
-            cached_user: cachedUserInfo,
-            login_method: 'named_guest'
-          });
-        }
-
-        // Record instant login to database metrics
-        try {
-          await updateDoc(docRef, {
-            loginDates: arrayUnion(todayStr),
-            lastActive: new Date().toISOString()
-          });
-        } catch (e) {
-          console.error("Failed to log guest instant login:", e);
-        }
-
-        setIsDataLoaded(true);
-      } else {
-        // If document doesn't exist, create it with default data
-        const defaultTasks = [
-          { id: 1, text: 'Review project proposals', completed: false },
-          { id: 2, text: 'Reply to emails', completed: true },
-        ];
-        
-        const payload = {
-          links: DEFAULT_LINKS,
-          tasksByDate: { [todayStr]: defaultTasks }, 
-          currentLocation: { city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' },
-          customBg: null,
-          userName: name,
-          email: null,
-          totalTimeSpent: 0,
-          timeSpentByDate: { [todayStr]: 0 },
-          loginDates: [todayStr],
-          lastActive: new Date().toISOString(),
-          [`firstLogin_${todayStr}`]: new Date().toISOString()
-        };
-
-        lastDbData.current = payload;
-        await setDoc(docRef, payload);
-
-        setUserName(name);
-        setTasksByDate({ [todayStr]: defaultTasks });
-        setLinks(DEFAULT_LINKS);
-        setCustomBg(null);
-
-        const cachedUserInfo = {
-          uid: userCredential.user.uid,
-          email: null,
-          displayName: name
-        };
-
-        localStorage.setItem('links', JSON.stringify(DEFAULT_LINKS));
-        localStorage.setItem('tasksByDate', JSON.stringify({ [todayStr]: defaultTasks }));
-        localStorage.setItem('currentLocation', JSON.stringify({ city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' }));
-        localStorage.removeItem('customBg');
-        localStorage.setItem('userName', JSON.stringify(name));
-        localStorage.setItem('is24Hour', JSON.stringify(false));
-        localStorage.setItem('showSeconds', JSON.stringify(true));
-        localStorage.setItem('cached_user', JSON.stringify(cachedUserInfo));
-        localStorage.setItem('login_method', 'named_guest');
-        
-        if (typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:' && window.chrome && chrome.storage && chrome.storage.local) {
-          chrome.storage.local.set({
-            links: DEFAULT_LINKS,
-            tasksByDate: { [todayStr]: defaultTasks },
-            currentLocation: { city: 'Barrackpore', timezone: 'Asia/Kolkata', temp: '28°C', desc: 'Partly Cloudy' },
-            customBg: null,
-            userName: name,
-            is24Hour: false,
-            showSeconds: true,
-            cached_user: cachedUserInfo,
-            login_method: 'named_guest'
-          });
-        }
-        setIsDataLoaded(true);
-      }
-    } catch (err) {
-      console.error(err);
-      setAuthError("Failed to get started: " + err.message);
-    } finally {
-      setAuthLoading(false);
+  const finalizeAccountLink = async (linkedUser, method) => {
+    const linkedEmail = linkedUser.email || null;
+    await updateDoc(doc(db, 'users', linkedUser.uid), {
+      email: linkedEmail
+    });
+    const cachedUserInfo = {
+      uid: linkedUser.uid,
+      email: linkedEmail,
+      displayName: linkedUser.displayName || userName || null
+    };
+    localStorage.setItem('cached_user', JSON.stringify(cachedUserInfo));
+    localStorage.setItem('login_method', method);
+    if (hasChromeLocalStorage()) {
+      window.chrome.storage.local.set({
+        cached_user: cachedUserInfo,
+        login_method: method
+      });
+    }
+    if (lastDbData.current) {
+      lastDbData.current = { ...lastDbData.current, email: linkedEmail };
     }
   };
 
@@ -1493,11 +1477,9 @@ export default function App() {
       // Link the current anonymous user account with the email/password credential
       const userCredential = await linkWithCredential(auth.currentUser, credential);
       
-      // Update display name in Firebase profile and Firestore doc
+      // Update display name in Firebase profile and Firestore/storage metadata
       await updateProfile(userCredential.user, { displayName: userName });
-      await updateDoc(doc(db, 'users', userCredential.user.uid), {
-        email: linkEmail.trim()
-      });
+      await finalizeAccountLink(userCredential.user, 'email');
 
       // Send verification email
       await sendEmailVerification(userCredential.user);
@@ -1560,11 +1542,7 @@ export default function App() {
 
               const credential = GoogleAuthProvider.credential(null, accessToken);
               const userCredential = await linkWithCredential(auth.currentUser, credential);
-
-              // Update Firestore user document
-              await updateDoc(doc(db, 'users', userCredential.user.uid), {
-                email: userCredential.user.email
-              });
+              await finalizeAccountLink(userCredential.user, 'google');
 
               setLinkSuccess("Account successfully linked with Google!");
               setTimeout(() => setShowRegisterModal(false), 1500);
@@ -1585,11 +1563,7 @@ export default function App() {
         const result = await signInWithPopup(auth, provider);
         const credential = GoogleAuthProvider.credentialFromResult(result);
         const userCredential = await linkWithCredential(auth.currentUser, credential);
-
-        // Update Firestore user document
-        await updateDoc(doc(db, 'users', userCredential.user.uid), {
-          email: userCredential.user.email
-        });
+        await finalizeAccountLink(userCredential.user, 'google');
 
         setLinkSuccess("Account successfully linked with Google!");
         setTimeout(() => setShowRegisterModal(false), 1500);
@@ -1704,17 +1678,28 @@ export default function App() {
     }
   };
 
+  const resetForgotFlowState = () => {
+    setOtpCode('');
+    setOtpToken('');
+    setResetCustomToken('');
+    setResetPasswordToken('');
+    setNewPassword('');
+    setConfirmNewPassword('');
+    setPasswordError('');
+    setAuthError('');
+    setAuthSuccess('');
+  };
+
   // 2. Generate a highly secure password
-  const generateStrongPassword = () => {
-    const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*";
-    let newPass = "";
-    for(let i = 0; i < 16; i++) {
-      newPass += chars.charAt(Math.floor(Math.random() * chars.length));
+  const generateStrongPassword = (forReset = false) => {
+    const newPass = createStrongPassword();
+    if (forReset) {
+      setNewPassword(newPass);
+      setConfirmNewPassword(newPass);
+    } else {
+      setPassword(newPass);
+      setConfirmPassword(newPass);
     }
-    // Ensure it has at least one special character to pass validation
-    newPass += "!"; 
-    setPassword(newPass);
-    setConfirmPassword(newPass);
     setPasswordError('');
   };
 
@@ -1727,10 +1712,8 @@ export default function App() {
     if (authStep === 'signup') {
       if (!signupName.trim()) return setAuthError("Please tell us what to call you.");
       if (password !== confirmPassword) return setPasswordError("Passwords do not match.");
-      // Strict boundaries: 6 chars, 1 uppercase, 1 special char
-      const strongRegex = new RegExp("^(?=.*[A-Z])(?=.*[!@#$&*]).{6,}$");
-      if (!strongRegex.test(password)) {
-        return setPasswordError("Password must be 6+ chars, include 1 uppercase & 1 special character (!@#$&*).");
+      if (!STRONG_PASSWORD_REGEX.test(password)) {
+        return setPasswordError(STRONG_PASSWORD_MSG);
       }
     }
 
@@ -1738,43 +1721,156 @@ export default function App() {
       if (authStep === 'login') {
         await signInWithEmailAndPassword(auth, email, password);
       } else {
+        const trimmedName = signupName.trim();
+        pendingLoginProfileRef.current = {
+          userName: trimmedName,
+          method: 'email',
+          preserveLocalState: false
+        };
         const userCredential = await createUserWithEmailAndPassword(auth, email, password);
-        // Save their chosen name to their Firebase profile instantly!
-        await updateProfile(userCredential.user, { displayName: signupName.trim() });
-        // Also ensure it syncs to their database document
-        await updateDoc(doc(db, 'users', userCredential.user.uid), { 
-          userName: signupName.trim() 
-        });
+        await updateProfile(userCredential.user, { displayName: trimmedName });
+        await setDoc(doc(db, 'users', userCredential.user.uid), {
+          userName: trimmedName
+        }, { merge: true });
       }
     } catch (err) {
-      setAuthError(err.message.replace("Firebase: ", ""));
+      pendingLoginProfileRef.current = null;
+      if (err.code === 'auth/email-already-in-use') {
+        setAuthStep('login');
+        setAuthError("This email is already registered. Please sign in with your password or Google.");
+      } else {
+        setAuthError(err.message.replace("Firebase: ", ""));
+      }
+    }
+  };
+
+  const handleSendForgotOtp = async () => {
+    setAuthError('');
+    setAuthSuccess('');
+    setPasswordError('');
+    setIsSendingOtp(true);
+    try {
+      const data = await postAuthApi('/api/send-otp', { email });
+      setOtpToken(data.otpToken);
+      setOtpCode('');
+      setAuthStep('forgot-otp');
+      setAuthSuccess(`6-digit OTP sent to ${email}`);
+    } catch (err) {
+      setAuthError(err.message || 'Could not send verification code.');
+    } finally {
+      setIsSendingOtp(false);
+    }
+  };
+
+  const handleVerifyOtp = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthSuccess('');
+    const code = otpCode.trim();
+    if (!/^\d{6}$/.test(code)) {
+      setAuthError('Please enter the 6-digit verification code.');
+      return;
+    }
+
+    setIsVerifyingOtp(true);
+    try {
+      const data = await postAuthApi('/api/verify-otp', {
+        email,
+        otp: code,
+        otpToken
+      });
+      setResetCustomToken(data.customToken);
+      setResetPasswordToken(data.resetToken);
+      setOtpToken('');
+      setOtpCode('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setPasswordError('');
+      setAuthStep('reset-choice');
+    } catch (err) {
+      setAuthError(err.message || 'Invalid or expired OTP code.');
+    } finally {
+      setIsVerifyingOtp(false);
+    }
+  };
+
+  const handleSkipPasswordUpdate = async () => {
+    if (!resetCustomToken) return;
+    setAuthError('');
+    setIsUpdatingPassword(true);
+    try {
+      await signInWithCustomToken(auth, resetCustomToken);
+      resetForgotFlowState();
+      setAuthStep('onboarding');
+    } catch (err) {
+      setAuthError(err.message?.replace('Firebase: ', '') || 'Could not sign in.');
+    } finally {
+      setIsUpdatingPassword(false);
+    }
+  };
+
+  const handleUpdatePasswordAfterOtp = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setPasswordError('');
+
+    if (newPassword !== confirmNewPassword) {
+      setPasswordError('Passwords do not match.');
+      return;
+    }
+    if (!STRONG_PASSWORD_REGEX.test(newPassword)) {
+      setPasswordError(STRONG_PASSWORD_MSG);
+      return;
+    }
+
+    setIsUpdatingPassword(true);
+    try {
+      await postAuthApi('/api/reset-password', {
+        resetToken: resetPasswordToken,
+        newPassword
+      });
+      await signInWithCustomToken(auth, resetCustomToken);
+      resetForgotFlowState();
+      setAuthStep('onboarding');
+    } catch (err) {
+      setAuthError(err.message?.replace('Firebase: ', '') || 'Could not update password.');
+    } finally {
+      setIsUpdatingPassword(false);
     }
   };
 
   const handleMagicLink = async () => {
     setAuthError('');
     setAuthSuccess('');
-    
-    const actionCodeSettings = {
-      url: window.location.origin, // Automatically uses localhost OR Vercel
-      handleCodeInApp: true,
-    };
+    setIsSendingMagicLink(true);
+
+    const continueUrl =
+      import.meta.env.VITE_APP_URL ||
+      (window.location.protocol.startsWith('http') ? window.location.origin : '');
 
     try {
-      await sendSignInLinkToEmail(auth, email, actionCodeSettings);
+      await postAuthApi('/api/send-magic-link', { email, continueUrl });
       window.localStorage.setItem('emailForSignIn', email);
       setAuthSuccess('✨ Magic link sent! Check your email inbox.');
     } catch (err) {
-      setAuthError(err.message.replace("Firebase: ", ""));
+      setAuthError(err.message?.replace('Firebase: ', '') || 'Failed to send Magic Link.');
+    } finally {
+      setIsSendingMagicLink(false);
     }
   };
 
-  const handleSignOut = () => {
-    signOut(auth);
-    localStorage.clear();
-    if (typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:' && window.chrome && chrome.storage && chrome.storage.local) {
-      chrome.storage.local.clear();
-    }
+  const handleSignOut = async () => {
+    await flushPendingSync();
+    pendingLoginProfileRef.current = null;
+    pendingSyncRef.current = null;
+    lastDbData.current = null;
+    lastSyncedUidRef.current = null;
+    setIsDataLoaded(false);
+    clearUserStoragePreserveBgCache();
+    resetSessionState();
+    resetForgotFlowState();
+    setAuthStep('onboarding');
+    await signOut(auth);
   };
 
   const handleSelectCity = async (city) => {
@@ -1991,8 +2087,14 @@ export default function App() {
     setShowAddLinkModal(false);
   };
 
+  const isBgBlurred = customBg ? customBgBlur : true;
+  const resetPasswordMismatch = Boolean(confirmNewPassword && newPassword !== confirmNewPassword);
+  const resetInlineError = resetPasswordMismatch ? 'Passwords do not match.' : passwordError;
+  const resetPasswordStrength = getPasswordStrength(newPassword);
+  let mainContent = null;
+
   if (isBanned) {
-    return (
+    mainContent = (
       <div className="min-h-screen w-screen bg-[#0a0a0a] flex items-center justify-center relative overflow-auto font-sans py-6 px-4">
         <div className="absolute inset-0 bg-red-950/20" />
         <div className="bg-[#1a1a1a]/90 backdrop-blur-xl border border-red-500/20 p-6 sm:p-8 rounded-3xl shadow-2xl w-full max-w-sm sm:max-w-md text-center z-10 animate-in fade-in zoom-in-95 duration-300">
@@ -2016,10 +2118,8 @@ export default function App() {
         </div>
       </div>
     );
-  }
-
-  if (isDeleted) {
-    return (
+  } else if (isDeleted) {
+    mainContent = (
       <div className="min-h-screen w-screen bg-[#0a0a0a] flex items-center justify-center relative overflow-auto font-sans py-6 px-4">
         <div className="absolute inset-0 bg-zinc-950/20" />
         <div className="bg-[#1a1a1a]/90 backdrop-blur-xl border border-white/10 p-6 sm:p-8 rounded-3xl shadow-2xl w-full max-w-sm sm:max-w-md text-center z-10 animate-in fade-in zoom-in-95 duration-300">
@@ -2043,14 +2143,15 @@ export default function App() {
         </div>
       </div>
     );
-  }
-
-  if (authLoading) {
-    return <div className="h-screen w-screen bg-[#0a0a0a] flex items-center justify-center"><Loader2 className="w-8 h-8 text-blue-500 animate-spin" /></div>;
-  }
-
-  if (!user) {
-    return (
+  } else if (authLoading) {
+    mainContent = (
+      <div className="h-screen w-screen relative overflow-hidden bg-[#0a0a0a] flex items-center justify-center">
+        <BackgroundBackdrop imageUrl={customBg || bgImage} isBlurred={isBgBlurred} />
+        <Loader2 className="relative z-10 w-8 h-8 text-blue-500 animate-spin" />
+      </div>
+    );
+  } else if (!user) {
+    mainContent = (
       <div className="min-h-screen w-screen bg-[#0a0a0a] flex items-center justify-center relative overflow-auto font-sans py-6 px-4">
         <div className="absolute inset-0 bg-gradient-to-br from-blue-900/20 to-purple-900/20" />
         <div className="bg-[#1a1a1a]/90 backdrop-blur-xl border border-white/10 p-6 sm:p-8 rounded-3xl shadow-2xl w-full max-w-sm sm:max-w-md text-center z-10">
@@ -2139,11 +2240,11 @@ export default function App() {
           )}
 
           {/* STEP 2: Sign In OR Sign Up */}
-          {authStep !== 'email' && authStep !== 'onboarding' && (
+          {(authStep === 'login' || authStep === 'signup') && (
             <form onSubmit={handleFinalAuth} className="space-y-4 mb-6 animate-in fade-in slide-in-from-right-4 duration-300">
               <div className="flex items-center justify-between px-1">
                 <span className="text-white/50 text-xs truncate max-w-[200px]">{email}</span>
-                <button type="button" onClick={() => { setAuthStep('email'); setPassword(''); setConfirmPassword(''); }} className="text-blue-400 text-xs hover:underline">Change</button>
+                <button type="button" onClick={() => { setAuthStep('email'); setPassword(''); setConfirmPassword(''); resetForgotFlowState(); }} className="text-blue-400 text-xs hover:underline cursor-pointer">Change</button>
               </div>
 
               {authStep === 'signup' && (
@@ -2158,11 +2259,24 @@ export default function App() {
               )}
 
               <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" required className="w-full bg-white/5 border border-white/10 rounded-2xl px-4 py-3.5 text-white placeholder:text-white/30 focus:outline-none focus:border-blue-500/50 transition-colors text-sm" />
-              
+
+              {authStep === 'login' && (
+                <div className="flex justify-end px-1 -mt-1">
+                  <button
+                    type="button"
+                    onClick={handleSendForgotOtp}
+                    disabled={isSendingOtp}
+                    className="text-xs text-blue-400 hover:text-blue-300 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {isSendingOtp ? 'Sending OTP...' : 'Forgot password?'}
+                  </button>
+                </div>
+              )}
+
               {authStep === 'signup' && (
                 <>
                   <input type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="Confirm Password" required className="w-full bg-white/5 border border-white/10 rounded-2xl px-4 py-3.5 text-white placeholder:text-white/30 focus:outline-none focus:border-blue-500/50 transition-colors text-sm" />
-                  <button type="button" onClick={generateStrongPassword} className="w-full py-2 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-xs font-medium tracking-wide transition-colors text-white flex items-center justify-center gap-2">
+                  <button type="button" onClick={() => generateStrongPassword(false)} className="w-full py-2 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-xs font-medium tracking-wide transition-colors text-white flex items-center justify-center gap-2 cursor-pointer">
                     <ShieldCheck className="w-3.5 h-3.5" /> Generate Secure Password
                   </button>
                 </>
@@ -2172,7 +2286,7 @@ export default function App() {
               {authError && <p className="text-red-400 text-xs text-left px-1">{authError}</p>}
               {authSuccess && <p className="text-green-400 text-xs text-left px-1 font-medium">{authSuccess}</p>}
               
-              <button type="submit" className="w-full py-3.5 bg-blue-600 hover:bg-blue-500 rounded-2xl text-sm font-medium tracking-wide transition-colors shadow-lg text-white flex items-center justify-center gap-2 mt-2">
+              <button type="submit" className="w-full py-3.5 bg-blue-600 hover:bg-blue-500 rounded-2xl text-sm font-medium tracking-wide transition-colors shadow-lg text-white flex items-center justify-center gap-2 mt-2 cursor-pointer">
                 {authStep === 'login' ? 'Sign In' : 'Create Account'}
               </button>
 
@@ -2182,27 +2296,189 @@ export default function App() {
                 <div className="relative flex-grow border-t border-white/10"></div>
               </div>
 
-              <button type="button" onClick={handleMagicLink} className="w-full py-3 bg-white/5 hover:bg-white/10 border border-white/10 rounded-2xl text-xs font-medium tracking-wide transition-colors text-white flex items-center justify-center gap-2">
-                ✨ Sign in with Magic Link instead
+              <button
+                type="button"
+                onClick={handleMagicLink}
+                disabled={isSendingMagicLink}
+                className="w-full py-3 bg-white/5 hover:bg-white/10 border border-white/10 rounded-2xl text-xs font-medium tracking-wide transition-colors text-white flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                {isSendingMagicLink ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : '✨ Sign in with Magic Link instead'}
               </button>
 
               <button
                 type="button"
-                onClick={() => { setAuthStep('onboarding'); setAuthError(''); }}
-                className="text-white/40 hover:text-white/60 text-xs transition-colors block mx-auto mt-4"
+                onClick={() => {
+                  setAuthStep(authStep === 'login' ? 'signup' : 'login');
+                  setAuthError('');
+                  setPasswordError('');
+                }}
+                className="text-blue-400 hover:text-blue-300 text-xs transition-colors block mx-auto mt-3 cursor-pointer"
+              >
+                {authStep === 'login' ? 'New user? Create an account' : 'Already have an account? Sign In'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => { setAuthStep('onboarding'); resetForgotFlowState(); }}
+                className="text-white/40 hover:text-white/60 text-xs transition-colors block mx-auto mt-3 cursor-pointer"
               >
                 ← Back to start
+              </button>
+            </form>
+          )}
+
+          {/* STEP 2B: Verify Email OTP */}
+          {authStep === 'forgot-otp' && (
+            <form onSubmit={handleVerifyOtp} className="space-y-4 mb-2 animate-in fade-in slide-in-from-right-4 duration-300">
+              <div className="flex items-center justify-between px-1">
+                <span className="text-white/50 text-xs truncate max-w-[200px]">{email}</span>
+                <button
+                  type="button"
+                  onClick={() => { setAuthStep('email'); resetForgotFlowState(); }}
+                  className="text-blue-400 text-xs hover:underline cursor-pointer"
+                >
+                  Change
+                </button>
+              </div>
+
+              <div className="bg-blue-500/10 border border-blue-500/20 p-3 rounded-xl text-left">
+                <p className="text-blue-300 text-xs font-medium mb-0.5">Verify your email</p>
+                <p className="text-white/50 text-[11px]">Enter the 6-digit OTP sent to your email address.</p>
+              </div>
+
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                autoFocus
+                value={otpCode}
+                onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
+                placeholder="000000"
+                required
+                className="w-full bg-white/5 border border-white/10 rounded-2xl px-4 py-3.5 text-center font-mono text-lg tracking-[0.4em] text-white placeholder:text-white/20 focus:outline-none focus:border-blue-500/50 transition-colors"
+              />
+
+              {authError && <p className="text-red-400 text-xs text-left px-1">{authError}</p>}
+              {authSuccess && <p className="text-green-400 text-xs text-left px-1 font-medium">{authSuccess}</p>}
+
+              <button
+                type="submit"
+                disabled={isVerifyingOtp}
+                className="w-full py-3.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-2xl text-sm font-medium tracking-wide transition-colors shadow-lg text-white flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {isVerifyingOtp ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Verify OTP'}
+              </button>
+
+              <div className="flex items-center justify-between px-1 pt-1">
+                <button
+                  type="button"
+                  onClick={() => { setAuthStep('login'); setAuthError(''); setAuthSuccess(''); }}
+                  className="text-white/40 hover:text-white/70 text-xs transition-colors cursor-pointer"
+                >
+                  ← Back to sign in
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSendForgotOtp}
+                  disabled={isSendingOtp}
+                  className="text-blue-400 hover:text-blue-300 text-xs transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {isSendingOtp ? 'Sending...' : 'Resend OTP'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* STEP 2C: Update Password OR Skip to Homepage */}
+          {authStep === 'reset-choice' && (
+            <form onSubmit={handleUpdatePasswordAfterOtp} className="space-y-3.5 mb-2 animate-in fade-in slide-in-from-right-4 duration-300">
+              <div className="bg-green-500/10 border border-green-500/20 p-3 rounded-xl text-left flex items-start gap-2.5">
+                <CheckCircle className="w-4 h-4 text-green-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-green-300 text-xs font-medium">OTP Verified!</p>
+                  <p className="text-white/50 text-[11px]">Set a new password below, or skip straight to your homepage.</p>
+                </div>
+              </div>
+
+              <PasswordField
+                value={newPassword}
+                onChange={(e) => {
+                  setNewPassword(e.target.value);
+                  setPasswordError('');
+                }}
+                placeholder="New Password"
+              />
+              <PasswordField
+                value={confirmNewPassword}
+                onChange={(e) => {
+                  setConfirmNewPassword(e.target.value);
+                  setPasswordError('');
+                }}
+                placeholder="Confirm New Password"
+              />
+
+              {/* Mismatch Error / Password Strength + Compact Generate Button */}
+              <div className="flex items-center justify-between gap-3 px-1 min-h-[30px]">
+                <div className="flex-1 min-w-0 text-left">
+                  {resetInlineError ? (
+                    <p className="text-red-400 text-xs font-medium leading-tight">{resetInlineError}</p>
+                  ) : resetPasswordStrength ? (
+                    <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1">
+                        {[1, 2, 3].map((bar) => (
+                          <span
+                            key={bar}
+                            className={`h-1.5 w-4 rounded-full transition-colors ${
+                              bar <= resetPasswordStrength.bars ? resetPasswordStrength.barColor : 'bg-white/10'
+                            }`}
+                          />
+                        ))}
+                      </div>
+                      <span className={`text-xs font-medium ${resetPasswordStrength.textColor}`}>
+                        {resetPasswordStrength.label}
+                      </span>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-white/35 truncate">6+ chars, uppercase &amp; symbol</p>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => generateStrongPassword(true)}
+                  className="shrink-0 px-3 py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-xs font-medium text-white/85 hover:text-white transition-colors flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-blue-400" />
+                  Generate
+                </button>
+              </div>
+
+              {authError && <p className="text-red-400 text-xs text-left px-1">{authError}</p>}
+
+              <button
+                type="submit"
+                disabled={isUpdatingPassword}
+                className="w-full py-3 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-2xl text-sm font-medium tracking-wide transition-colors shadow-lg text-white flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {isUpdatingPassword ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Update Password & Continue'}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSkipPasswordUpdate}
+                disabled={isUpdatingPassword}
+                className="w-full py-3 bg-white/6 hover:bg-white/12 border border-white/10 rounded-2xl text-xs font-medium tracking-wide transition-colors text-white/80 hover:text-white cursor-pointer disabled:opacity-50"
+              >
+                Skip & Go to Homepage →
               </button>
             </form>
           )}
         </div>
       </div>
     );
-  }
-
-  if (currentView === 'admin') {
-    return <AdminPanel onBack={() => window.location.hash = ''} />;
-  }
+  } else if (currentView === 'admin') {
+    mainContent = <AdminPanel onBack={() => window.location.hash = ''} />;
+  } else {
 
   let formattedTime = '';
   let formattedDate = '';
@@ -2226,20 +2502,9 @@ export default function App() {
     formattedDate = new Intl.DateTimeFormat('en-US', { weekday: 'long', month: 'long', day: 'numeric' }).format(currentTime);
   }
 
-  return (
+  mainContent = (
     <div className="h-screen w-screen relative font-sans overflow-hidden text-white flex flex-col">
-      {/* Background image with blur effect to hide watermarks */}
-      <div 
-        className="absolute inset-0 bg-cover bg-center transition-all duration-1000 ease-in-out" 
-        style={{ 
-          backgroundImage: `url(${customBg || bgImage})`,
-          filter: customBg ? (customBgBlur ? 'blur(3px)' : 'none') : 'blur(3px)',
-          transform: customBg && !customBgBlur ? 'scale(1)' : 'scale(1.05)'
-        }} 
-      />
-      {/* Rich layered overlay: dark vignette + subtle gradient tint */}
-      <div className="absolute inset-0 bg-gradient-to-b from-black/60 via-black/30 to-black/70" />
-      <div className="absolute inset-0 bg-gradient-to-tr from-blue-950/20 via-transparent to-purple-950/20" />
+      <BackgroundBackdrop imageUrl={customBg || bgImage} isBlurred={isBgBlurred} />
 
       <header className="relative z-50 w-full px-4 py-3 sm:px-5 sm:py-3 md:px-8 md:py-4 flex justify-between items-center gap-2 shrink-0">
         <div className="relative" ref={menuRef}>
@@ -2674,7 +2939,7 @@ export default function App() {
         </div>
 
         <p className="text-[9px] text-white/25 font-light tracking-widest text-center mt-2" style={{ textShadow: '0 1px 4px rgba(0,0,0,0.8)' }}>
-          Developed with ❤️ by Debabrata &copy; {new Date().getFullYear()}
+          Developed with ❤️ by Debabrata &copy; {new Date().getFullYear()} &middot; v{__APP_VERSION__}
         </p>
       </footer>
 
@@ -3373,6 +3638,95 @@ export default function App() {
         setDismissedAt={setDismissedAt}
       />
       {/* Vercel wake up ping */}
+    </div>
+  );
+  }
+
+  return (
+    <>
+      {mainContent}
+      <MagicLinkModal
+        isOpen={showMagicLinkModal}
+        email={magicLinkEmail}
+        setEmail={setMagicLinkEmail}
+        error={magicLinkError}
+        isSubmitting={isVerifyingMagicLink}
+        onSubmit={handleMagicLinkSubmit}
+        onClose={() => {
+          setShowMagicLinkModal(false);
+          setMagicLinkError('');
+        }}
+      />
+    </>
+  );
+}
+
+/**
+ * Compact glassmorphic modal for verifying email on cross-device Magic Link sign-ins.
+ */
+function MagicLinkModal({ isOpen, email, setEmail, error, isSubmitting, onSubmit, onClose }) {
+  if (!isOpen) return null;
+
+  return (
+    <div className="fixed inset-0 z-[200] flex items-center justify-center p-4">
+      <div className="absolute inset-0 bg-black/70 backdrop-blur-md" onClick={onClose} />
+
+      <div className="relative z-10 w-full max-w-[340px] bg-[#111]/95 border border-white/10 rounded-2xl shadow-2xl backdrop-blur-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+        <div className="absolute top-0 left-1/2 -translate-x-1/2 w-24 h-px bg-gradient-to-r from-transparent via-blue-500/60 to-transparent" />
+
+        <div className="px-5 pt-4 pb-3 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-blue-500/25 shrink-0">
+              <Mail className="w-4 h-4 text-white" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-white leading-tight">Verify Email</h2>
+              <p className="text-[11px] text-white/40">Confirm email to complete sign-in</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="w-7 h-7 rounded-lg bg-white/5 hover:bg-white/12 flex items-center justify-center text-white/40 hover:text-white transition cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <form onSubmit={onSubmit} className="px-5 pb-4 space-y-3">
+          <input
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="you@example.com"
+            autoFocus
+            required
+            className="w-full bg-white/5 border border-white/10 hover:border-white/20 focus:border-blue-500/70 focus:bg-blue-500/5 rounded-xl px-3.5 py-2.5 text-sm text-white placeholder:text-white/25 outline-none transition-all"
+          />
+
+          {error && (
+            <p className="text-red-400 text-[11px] leading-snug px-0.5">{error}</p>
+          )}
+
+          <div className="flex gap-2 pt-0.5">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={isSubmitting}
+              className="flex-1 bg-white/6 hover:bg-white/12 text-white/65 hover:text-white py-2 rounded-xl text-xs font-medium transition cursor-pointer disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={isSubmitting}
+              className="flex-1 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 disabled:opacity-50 text-white py-2 rounded-xl text-xs font-semibold transition cursor-pointer shadow-md shadow-blue-500/20 flex items-center justify-center gap-1.5"
+            >
+              {isSubmitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Sign In'}
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
   );
 }
