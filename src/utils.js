@@ -85,3 +85,274 @@ export const cacheRemoteImage = async (url, maxWidth = 1280, maxHeight = 720, qu
     return null;
   }
 };
+
+const IP_GEO_PROVIDERS = [
+  {
+    name: 'freeipapi.com',
+    buildUrl: (ip) => `https://freeipapi.com/api/json/${encodeURIComponent(ip)}`,
+    parse: (data) => ({
+      ok: Boolean(data && data.latitude !== undefined && data.longitude !== undefined),
+      lat: data?.latitude,
+      lng: data?.longitude,
+      city: data?.cityName,
+      country: data?.countryName
+    })
+  },
+  {
+    name: 'ipwho.is',
+    buildUrl: (ip) => `https://ipwho.is/${encodeURIComponent(ip)}`,
+    parse: (data) => ({
+      ok: Boolean(data?.success),
+      lat: data?.latitude,
+      lng: data?.longitude,
+      city: data?.city,
+      country: data?.country
+    })
+  },
+  {
+    name: 'ipapi.co',
+    buildUrl: (ip) => `https://ipapi.co/${encodeURIComponent(ip)}/json/`,
+    parse: (data) => ({
+      ok: Boolean(data && !data.error),
+      lat: data?.latitude,
+      lng: data?.longitude,
+      city: data?.city,
+      country: data?.country_name
+    })
+  },
+  {
+    name: 'geojs.io',
+    buildUrl: (ip) => `https://get.geojs.io/v1/ip/geo/${encodeURIComponent(ip)}.json`,
+    parse: (data) => ({
+      ok: Boolean(data && data.latitude !== undefined && data.longitude !== undefined),
+      lat: data?.latitude,
+      lng: data?.longitude,
+      city: data?.city,
+      country: data?.country
+    })
+  }
+];
+
+function toFiniteCoord(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+/**
+ * Normalizes a cached or resolved IP location record into finite numeric coordinates.
+ */
+export function normalizeGeoEntry(entry) {
+  if (!entry) return null;
+  if (typeof entry === 'string') {
+    return { cityCountry: entry, lat: null, lng: null };
+  }
+  const lat = toFiniteCoord(entry.lat);
+  const lng = toFiniteCoord(entry.lng);
+  const hasCoords = lat !== null && lng !== null && !(lat === 0 && lng === 0);
+  return {
+    cityCountry: entry.cityCountry || 'Unknown Location',
+    lat: hasCoords ? lat : null,
+    lng: hasCoords ? lng : null
+  };
+}
+
+/**
+ * Returns true if the cached IP location entry contains usable non-zero coordinates.
+ */
+export function hasValidGeoCoords(entry) {
+  const normalized = normalizeGeoEntry(entry);
+  return Boolean(normalized && normalized.lat !== null && normalized.lng !== null);
+}
+
+async function fetchJsonWithTimeout(url, timeoutMs, externalSignal) {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return null;
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+/**
+ * Resolves a public IP address to { cityCountry, lat, lng } using multiple CORS-friendly fallbacks.
+ */
+export async function resolveIpLocation(ip, signal) {
+  if (!ip || typeof ip !== 'string') return null;
+  const trimmedIp = ip.trim();
+  if (!trimmedIp) return null;
+
+  for (const provider of IP_GEO_PROVIDERS) {
+    if (signal?.aborted) return null;
+    try {
+      const data = await fetchJsonWithTimeout(provider.buildUrl(trimmedIp), 5000, signal);
+      if (!data) continue;
+
+      const parsed = provider.parse(data);
+      const lat = toFiniteCoord(parsed.lat);
+      const lng = toFiniteCoord(parsed.lng);
+      if (!parsed.ok || lat === null || lng === null || (lat === 0 && lng === 0)) {
+        continue;
+      }
+
+      const city = typeof parsed.city === 'string' ? parsed.city.trim() : '';
+      const country = typeof parsed.country === 'string' ? parsed.country.trim() : '';
+      const cityCountry = city && country ? `${city}, ${country}` : country || city || 'Unknown Location';
+      return { cityCountry, lat, lng };
+    } catch (err) {
+      if (signal?.aborted) return null;
+      console.warn(`${provider.name} lookup failed for ${trimmedIp}:`, err?.message || err);
+    }
+  }
+
+  return null;
+}
+
+const PUBLIC_IP_PROVIDERS = [
+  { url: 'https://api.ipify.org?format=json', extract: (d) => d?.ip },
+  { url: 'https://freeipapi.com/api/json', extract: (d) => d?.ipAddress },
+  { url: 'https://ipwho.is/', extract: (d) => d?.ip },
+  { url: 'https://get.geojs.io/v1/ip.json', extract: (d) => d?.ip }
+];
+
+/**
+ * Races CORS-enabled public IP providers and returns the fastest valid IP string.
+ */
+export async function fetchPublicIp(signal) {
+  if (signal?.aborted) return null;
+
+  const raceController = new AbortController();
+  const onExternalAbort = () => raceController.abort();
+  if (signal) {
+    signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  try {
+    const attempts = PUBLIC_IP_PROVIDERS.map(async (provider) => {
+      const data = await fetchJsonWithTimeout(provider.url, 4000, raceController.signal);
+      const rawIp = provider.extract(data);
+      if (typeof rawIp === 'string' && rawIp.trim()) {
+        return rawIp.trim();
+      }
+      throw new Error(`Invalid IP payload from ${provider.url}`);
+    });
+
+    return await Promise.any(attempts);
+  } catch {
+    return null;
+  } finally {
+    raceController.abort();
+    if (signal) {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+const FILE_EXTENSION_TLDS = /\.(js|mjs|cjs|ts|tsx|jsx|css|scss|less|html|htm|json|xml|md|txt|csv|log|py|java|c|cpp|h|php|rb|go|rs|sh|bat|ps1|png|jpg|jpeg|gif|svg|webp|pdf|zip|exe)$/i;
+const LOCAL_HOST_REGEX = /^(localhost|(\d{1,3}(?:\.\d{1,3}){3}))(?::(\d{1,5}))?([/?#][^\s]*)?$/i;
+const INTRANET_HOST_REGEX = /^([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)(?::(\d{1,5})([/?#][^\s]*)?|\/([^\s]*))$/;
+const WINDOWS_DRIVE_PATH_REGEX = /^[a-zA-Z]:[\\/]/;
+const DOMAIN_LIKE_REGEX = /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?::\d{1,5})?(?:[/?#][^\s]*)?$/;
+const VALID_TLD_REGEX = /\.(?:[a-zA-Z]{2,}|xn--[a-zA-Z0-9]+)$/i;
+
+function isValidIpv4(ip) {
+  const parts = ip.split('.');
+  return parts.length === 4 && parts.every((p) => {
+    const n = Number(p);
+    return Number.isInteger(n) && n >= 0 && n <= 255;
+  });
+}
+
+function windowsPathToFileUrl(winPath) {
+  const normalized = winPath.replace(/\\/g, '/');
+  return encodeURI(`file:///${normalized}`);
+}
+
+/**
+ * Classifies URL-bar input into direct web navigation, Google search, or local-file path.
+ */
+export function resolveOmniboxInput(rawInput) {
+  const trimmed = typeof rawInput === 'string' ? rawInput.trim() : '';
+  if (!trimmed) return null;
+
+  if (/^file:\/\//i.test(trimmed)) {
+    return { kind: 'local-file', url: trimmed, displayLabel: trimmed };
+  }
+  if (WINDOWS_DRIVE_PATH_REGEX.test(trimmed)) {
+    return { kind: 'local-file', url: windowsPathToFileUrl(trimmed), displayLabel: trimmed };
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      return { kind: 'url', url: parsed.href };
+    } catch {
+      return { kind: 'search', url: `https://www.google.com/search?q=${encodeURIComponent(trimmed)}` };
+    }
+  }
+
+  if (/^(javascript|vbscript|data):/i.test(trimmed)) {
+    return { kind: 'search', url: `https://www.google.com/search?q=${encodeURIComponent(trimmed)}` };
+  }
+
+  const localMatch = trimmed.match(LOCAL_HOST_REGEX);
+  if (localMatch) {
+    const host = localMatch[1].toLowerCase();
+    const ipPart = localMatch[2];
+    const port = localMatch[3] ? Number(localMatch[3]) : null;
+    if (
+      (host === 'localhost' || (ipPart && isValidIpv4(ipPart))) &&
+      (port === null || (port >= 1 && port <= 65535))
+    ) {
+      try {
+        const parsed = new URL(`http://${trimmed}`);
+        return { kind: 'url', url: parsed.href };
+      } catch {
+        // Fall through to search
+      }
+    }
+  }
+
+  // Single-label intranet/LAN host with trailing slash or port (e.g. softech-2/, softech-2:8080, erp/login)
+  const intranetMatch = trimmed.match(INTRANET_HOST_REGEX);
+  if (intranetMatch) {
+    const port = intranetMatch[2] ? Number(intranetMatch[2]) : null;
+    if (port === null || (port >= 1 && port <= 65535)) {
+      try {
+        const parsed = new URL(`http://${trimmed}`);
+        return { kind: 'url', url: parsed.href };
+      } catch {
+        // Fall through to search
+      }
+    }
+  }
+
+  if (!/\s/.test(trimmed) && DOMAIN_LIKE_REGEX.test(trimmed)) {
+    const hostOnly = trimmed.split(/[/:?#]/)[0].split(':')[0];
+    if (VALID_TLD_REGEX.test(hostOnly) && !FILE_EXTENSION_TLDS.test(hostOnly)) {
+      try {
+        const parsed = new URL(`https://${trimmed}`);
+        return { kind: 'url', url: parsed.href };
+      } catch {
+        // Fall through to search
+      }
+    }
+  }
+
+  return { kind: 'search', url: `https://www.google.com/search?q=${encodeURIComponent(trimmed)}` };
+}

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Search, Plus, Trash2, CloudSun, MapPin, Image as ImageIcon, X, Loader2, CheckCircle, LogOut, ShieldCheck, Settings, RefreshCw, GripVertical, Pencil, Check, Calendar, Mail, Eye, EyeOff } from 'lucide-react';
+import { Search, Plus, Trash2, CloudSun, MapPin, Image as ImageIcon, X, Loader2, CheckCircle, LogOut, ShieldCheck, Settings, RefreshCw, GripVertical, Pencil, Check, Calendar, Mail, Eye, EyeOff, Globe, ArrowRight, Sparkles } from 'lucide-react';
 import { useRegisterSW } from 'virtual:pwa-register/react';
 
 // --- Firebase Imports ---
@@ -18,7 +18,7 @@ import SortableLink from './components/SortableLink';
 
 // --- Constants & Utils ---
 import { ADMIN_EMAIL, MAX_LINKS } from './constants';
-import { getTodayStr, compressImage, cacheRemoteImage } from './utils';
+import { getTodayStr, compressImage, cacheRemoteImage, fetchPublicIp, resolveOmniboxInput } from './utils';
 import DEFAULT_BG_IMAGE from './assets/default-bg.jpg';
 
 const CACHED_BG_URL_KEY = 'cachedBgUrl';
@@ -39,6 +39,32 @@ const postAuthApi = async (endpoint, payload) => {
     throw new Error(data.error || `Request failed (${response.status})`);
   }
   return data;
+};
+
+const AUTH_ERROR_MESSAGES = {
+  'auth/wrong-password': 'Wrong password. Please try again.',
+  'auth/user-not-found': 'No account found with this email.',
+  'auth/invalid-email': 'Please enter a valid email address.',
+  'auth/too-many-requests': 'Too many failed attempts. Please try again later or reset your password.',
+  'auth/user-disabled': 'This account has been disabled.',
+  'auth/weak-password': 'Password is too weak.',
+  'auth/network-request-failed': 'Network error. Please check your internet connection.',
+  'auth/invalid-action-code': 'This sign-in link has expired or already been used.',
+  'auth/expired-action-code': 'This sign-in link has expired. Please request a new one.'
+};
+
+const formatFirebaseAuthError = (err, fallback = 'Something went wrong. Please try again.') => {
+  if (err?.code && AUTH_ERROR_MESSAGES[err.code]) {
+    return AUTH_ERROR_MESSAGES[err.code];
+  }
+  const cleaned = (err?.message || '')
+    .replace(/^Firebase:\s*/i, '')
+    .replace(/\s*\(auth\/[^)]+\)\.?$/i, '')
+    .trim();
+  if (!cleaned || /^Error\.?$/i.test(cleaned)) {
+    return fallback;
+  }
+  return cleaned;
 };
 
 const createStrongPassword = () => {
@@ -468,6 +494,96 @@ function PasswordField({ value, onChange, placeholder, required = true }) {
   );
 }
 
+/**
+ * Compact pill switch with elastic droplet slide animation.
+ */
+function ElasticSwitch({ checked, activeTrackClass, animPhase, onAnimEnd }) {
+  const animClass =
+    animPhase === 'to-on'
+      ? 'anim-to-on'
+      : animPhase === 'to-off'
+        ? 'anim-to-off'
+        : '';
+
+  return (
+    <span
+      className={`elastic-toggle-track shrink-0 ${
+        checked ? activeTrackClass : 'bg-white/15'
+      }`}
+    >
+      <span
+        onAnimationEnd={onAnimEnd}
+        className={`elastic-toggle-thumb ${checked ? 'is-on' : 'is-off'} ${animClass}`}
+      />
+    </span>
+  );
+}
+
+/**
+ * Compact toggle card button for clock and appearance settings.
+ */
+function ElasticToggleButton({
+  label,
+  checked,
+  disabled = false,
+  onToggle,
+  activeCardClass,
+  activeTrackClass,
+  compact = true
+}) {
+  const [animPhase, setAnimPhase] = useState(null);
+
+  const handleClick = () => {
+    if (!disabled) {
+      setAnimPhase(checked ? 'to-off' : 'to-on');
+    }
+    onToggle();
+  };
+
+  if (!compact) {
+    return (
+      <button
+        type="button"
+        onClick={handleClick}
+        className="w-full text-left px-3 py-2 rounded-lg transition-colors duration-300 flex items-center justify-between text-xs text-white/80 hover:bg-white/5 cursor-pointer"
+      >
+        <span className="flex items-center gap-2">
+          <span className="w-1.5 h-1.5 rounded-full bg-pink-400" />
+          {label}
+        </span>
+        <ElasticSwitch
+          checked={checked}
+          activeTrackClass={activeTrackClass}
+          animPhase={animPhase}
+          onAnimEnd={() => setAnimPhase(null)}
+        />
+      </button>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={handleClick}
+      className={`px-2.5 py-2 rounded-xl border transition-all duration-300 flex items-center justify-between gap-1.5 text-xs ${
+        disabled
+          ? 'opacity-40 cursor-not-allowed border-white/8 bg-white/3 text-white/50'
+          : checked
+            ? `${activeCardClass} text-white cursor-pointer`
+            : 'bg-white/5 hover:bg-white/8 border-white/10 text-white/70 cursor-pointer'
+      }`}
+    >
+      <span className="font-medium text-[11px]">{label}</span>
+      <ElasticSwitch
+        checked={checked}
+        activeTrackClass={activeTrackClass}
+        animPhase={animPhase}
+        onAnimEnd={() => setAnimPhase(null)}
+      />
+    </button>
+  );
+}
+
 export default function App() {
   const [user, setUser] = useState(() => {
     try {
@@ -608,9 +724,11 @@ export default function App() {
   const settingsRef = useRef(null);
   const lastDbData = useRef(null);
   const lastSyncedUidRef = useRef(null);
+  const serverIpRef = useRef('');
   const pendingSyncRef = useRef(null);
   const authSessionIdRef = useRef(0);
   const pendingLoginProfileRef = useRef(null);
+  const [todayDateStr, setTodayDateStr] = useState(getTodayStr);
   const [isWeatherRefreshing, setIsWeatherRefreshing] = useState(false);
 
   const applyUserDataToState = useCallback((normalized) => {
@@ -697,7 +815,43 @@ export default function App() {
   const isGuest = !!(user && user.isAnonymous && userName.toLowerCase() === 'guest');
   const isEmailVerified = !!(user && user.emailVerified);
 
-  // --- ANALYTICS: Time Spent Tracker ---
+  const syncClientIpForUser = useCallback(async (uid, dateStr, signal) => {
+    if (!uid || lastSyncedUidRef.current !== uid) return;
+
+    const cached = safeJsonParse(localStorage.getItem('user_ip_stored'), null);
+    const knownIp = serverIpRef.current;
+    const alreadyCheckedToday =
+      cached &&
+      typeof cached === 'object' &&
+      cached.uid === uid &&
+      cached.date === dateStr &&
+      Boolean(cached.ip) &&
+      knownIp === cached.ip;
+
+    if (alreadyCheckedToday) return;
+
+    try {
+      const currentIp = await fetchPublicIp(signal);
+      if (!currentIp || signal?.aborted || lastSyncedUidRef.current !== uid) {
+        return;
+      }
+
+      if (currentIp !== serverIpRef.current) {
+        await updateDoc(doc(db, 'users', uid), { ipAddress: currentIp });
+        serverIpRef.current = currentIp;
+      }
+
+      if (!signal?.aborted && lastSyncedUidRef.current === uid) {
+        localStorage.setItem(
+          'user_ip_stored',
+          JSON.stringify({ uid, date: dateStr, ip: currentIp })
+        );
+      }
+    } catch (e) {
+      console.error("Failed to log IP address:", e);
+    }
+  }, []);
+
   // --- ANALYTICS: Time Spent Tracker ---
   useEffect(() => {
     if (!user || !isDataLoaded) return;
@@ -716,6 +870,10 @@ export default function App() {
           loginDates: arrayUnion(todayStr), 
           lastActive: new Date().toISOString()
         });
+
+        if (!serverIpRef.current) {
+          syncClientIpForUser(user.uid, todayStr);
+        }
         
       } catch (err) {
         console.error("❌ Analytics ping failed:", err);
@@ -723,7 +881,7 @@ export default function App() {
     }, 60000); 
 
     return () => clearInterval(heartbeat);
-  }, [user, isDataLoaded]);
+  }, [user, isDataLoaded, syncClientIpForUser]);
 
   // --- NEW: Global Hash Router Logic ---
   const [currentView, setCurrentView] = useState('dashboard');
@@ -768,13 +926,77 @@ export default function App() {
     })
   );
 
+  const isShortcutDraggingRef = useRef(false);
+  const suppressShortcutClickRef = useRef(false);
+  const clearClickSuppressTimerRef = useRef(null);
+
+  useEffect(() => {
+    const handleWindowClickCapture = (e) => {
+      if (isShortcutDraggingRef.current || suppressShortcutClickRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        suppressShortcutClickRef.current = false;
+        if (clearClickSuppressTimerRef.current) {
+          clearTimeout(clearClickSuppressTimerRef.current);
+          clearClickSuppressTimerRef.current = null;
+        }
+      }
+    };
+
+    const handleWindowPointerDownCapture = () => {
+      if (!isShortcutDraggingRef.current && suppressShortcutClickRef.current) {
+        suppressShortcutClickRef.current = false;
+        if (clearClickSuppressTimerRef.current) {
+          clearTimeout(clearClickSuppressTimerRef.current);
+          clearClickSuppressTimerRef.current = null;
+        }
+      }
+    };
+
+    window.addEventListener('click', handleWindowClickCapture, true);
+    window.addEventListener('pointerdown', handleWindowPointerDownCapture, true);
+    return () => {
+      window.removeEventListener('click', handleWindowClickCapture, true);
+      window.removeEventListener('pointerdown', handleWindowPointerDownCapture, true);
+      if (clearClickSuppressTimerRef.current) {
+        clearTimeout(clearClickSuppressTimerRef.current);
+      }
+    };
+  }, []);
+
+  const endShortcutDrag = () => {
+    isShortcutDraggingRef.current = false;
+    suppressShortcutClickRef.current = true;
+    if (clearClickSuppressTimerRef.current) {
+      clearTimeout(clearClickSuppressTimerRef.current);
+    }
+    clearClickSuppressTimerRef.current = setTimeout(() => {
+      suppressShortcutClickRef.current = false;
+      clearClickSuppressTimerRef.current = null;
+    }, 150);
+  };
+
+  const handleDragStart = () => {
+    isShortcutDraggingRef.current = true;
+    suppressShortcutClickRef.current = true;
+    if (clearClickSuppressTimerRef.current) {
+      clearTimeout(clearClickSuppressTimerRef.current);
+      clearClickSuppressTimerRef.current = null;
+    }
+  };
+
+  const handleDragCancel = () => {
+    endShortcutDrag();
+  };
+
   const handleDragEnd = (event) => {
+    endShortcutDrag();
     const { active, over } = event;
     if (over && active.id !== over.id) {
       setLinks((items) => {
         const oldIndex = items.findIndex((item) => item.id === active.id);
         const newIndex = items.findIndex((item) => item.id === over.id);
-        return arrayMove(items, oldIndex, newIndex); 
+        return arrayMove(items, oldIndex, newIndex);
       });
     }
   };
@@ -784,6 +1006,10 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
   const [isSearching, setIsSearching] = useState(false);
+  const [omniboxQuery, setOmniboxQuery] = useState('');
+  const [omniboxHint, setOmniboxHint] = useState('');
+  const omniboxInputRef = useRef(null);
+  const hasAutoFocusedRef = useRef(false);
   const [bgImage, setBgImage] = useState(() => {
     try {
       const cachedData = localStorage.getItem(CACHED_BG_DATA_KEY);
@@ -865,7 +1091,7 @@ export default function App() {
       })
       .catch((err) => {
         if (isCancelled) return;
-        const message = err.message ? err.message.replace('Firebase: ', '') : 'Invalid or expired sign-in link.';
+        const message = formatFirebaseAuthError(err, 'Invalid or expired sign-in link.');
         setAuthError(message);
         setMagicLinkEmail(savedEmail);
         setMagicLinkError(message);
@@ -893,7 +1119,7 @@ export default function App() {
       setShowMagicLinkModal(false);
       setMagicLinkEmail('');
     } catch (err) {
-      const message = err.message ? err.message.replace('Firebase: ', '') : 'Invalid or expired sign-in link.';
+      const message = formatFirebaseAuthError(err, 'Invalid or expired sign-in link.');
       setMagicLinkError(message);
     } finally {
       setIsVerifyingMagicLink(false);
@@ -962,6 +1188,7 @@ export default function App() {
         setIsDataLoaded(false);
         lastDbData.current = null;
         lastSyncedUidRef.current = null;
+        serverIpRef.current = '';
         pendingSyncRef.current = null;
 
         const cachedUser = safeJsonParse(localStorage.getItem('cached_user'), null);
@@ -1007,6 +1234,7 @@ export default function App() {
       pendingSyncRef.current = null;
       if (switchedAccounts) {
         lastSyncedUidRef.current = null;
+        serverIpRef.current = '';
         resetSessionState();
         setAuthLoading(true);
       }
@@ -1026,6 +1254,7 @@ export default function App() {
       try {
         const { data, created } = await ensureUserDocument(docRef, currentUser, pendingProfile);
         if (isStale()) return;
+        serverIpRef.current = typeof data.ipAddress === 'string' ? data.ipAddress.trim() : '';
 
         if (data.disabled) {
           setIsBanned(true);
@@ -1079,6 +1308,7 @@ export default function App() {
       unsubscribeSnapshot = onSnapshot(docRef, (docSnap) => {
         if (isStale() || !docSnap.exists()) return;
         const data = docSnap.data();
+        serverIpRef.current = typeof data.ipAddress === 'string' ? data.ipAddress.trim() : '';
 
         if (data.disabled) {
           setIsBanned(true);
@@ -1194,35 +1424,24 @@ export default function App() {
     };
   }, [flushPendingSync]);
 
-  // --- Fetch client IP once and log to Firestore ---
+  // --- Fetch client IP per user/day and backfill if missing or changed ---
   useEffect(() => {
-    if (!user || !isDataLoaded) return;
-    const storedIp = localStorage.getItem('user_ip_stored');
-    if (!storedIp) {
-      const fetchIp = async () => {
-        try {
-          const res = await fetch('https://api.ipify.org?format=json');
-          if (res.ok) {
-            const data = await res.json();
-            if (data && data.ip) {
-              const docRef = doc(db, 'users', user.uid);
-              await updateDoc(docRef, { ipAddress: data.ip });
-              localStorage.setItem('user_ip_stored', data.ip);
-              console.log("Logged user IP:", data.ip);
-            }
-          }
-        } catch (e) {
-          console.error("Failed to log IP address:", e);
-        }
-      };
-      fetchIp();
-    }
-  }, [user, isDataLoaded]);
+    if (!user || !isDataLoaded || lastSyncedUidRef.current !== user.uid) return;
+
+    const controller = new AbortController();
+    syncClientIpForUser(user.uid, todayDateStr, controller.signal);
+
+    return () => {
+      controller.abort();
+    };
+  }, [user, isDataLoaded, todayDateStr, syncClientIpForUser]);
 
   useEffect(() => {
     const timer = setInterval(() => {
       const now = new Date();
       setCurrentTime(now);
+      const nextDateStr = getTodayStr();
+      setTodayDateStr(prev => (prev === nextDateStr ? prev : nextDateStr));
       
       // Auto-update greeting based on current hour
       const hour = now.getHours();
@@ -1738,8 +1957,10 @@ export default function App() {
       if (err.code === 'auth/email-already-in-use') {
         setAuthStep('login');
         setAuthError("This email is already registered. Please sign in with your password or Google.");
+      } else if (err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential') {
+        setAuthError("Wrong password. Please try again.");
       } else {
-        setAuthError(err.message.replace("Firebase: ", ""));
+        setAuthError(formatFirebaseAuthError(err, "Authentication failed. Please try again."));
       }
     }
   };
@@ -1803,7 +2024,7 @@ export default function App() {
       resetForgotFlowState();
       setAuthStep('onboarding');
     } catch (err) {
-      setAuthError(err.message?.replace('Firebase: ', '') || 'Could not sign in.');
+      setAuthError(formatFirebaseAuthError(err, 'Could not sign in.'));
     } finally {
       setIsUpdatingPassword(false);
     }
@@ -1833,7 +2054,7 @@ export default function App() {
       resetForgotFlowState();
       setAuthStep('onboarding');
     } catch (err) {
-      setAuthError(err.message?.replace('Firebase: ', '') || 'Could not update password.');
+      setAuthError(formatFirebaseAuthError(err, 'Could not update password.'));
     } finally {
       setIsUpdatingPassword(false);
     }
@@ -1865,6 +2086,10 @@ export default function App() {
     pendingSyncRef.current = null;
     lastDbData.current = null;
     lastSyncedUidRef.current = null;
+    serverIpRef.current = '';
+    hasAutoFocusedRef.current = false;
+    setOmniboxQuery('');
+    setOmniboxHint('');
     setIsDataLoaded(false);
     clearUserStoragePreserveBgCache();
     resetSessionState();
@@ -2091,6 +2316,81 @@ export default function App() {
   const resetPasswordMismatch = Boolean(confirmNewPassword && newPassword !== confirmNewPassword);
   const resetInlineError = resetPasswordMismatch ? 'Passwords do not match.' : passwordError;
   const resetPasswordStrength = getPasswordStrength(newPassword);
+
+  const isDashboardVisible = Boolean(
+    user &&
+    !authLoading &&
+    !isBanned &&
+    !isDeleted &&
+    authStep !== 'forgot-otp' &&
+    authStep !== 'forgot-reset' &&
+    currentView === 'dashboard'
+  );
+
+  const hasDashboardOverlay = Boolean(
+    showSettings ||
+    showTasksSidebar ||
+    showAddLinkModal ||
+    showRegisterModal ||
+    showMagicLinkModal ||
+    showLocationMenu ||
+    editingLink ||
+    editingName
+  );
+
+  useEffect(() => {
+    if (!isDashboardVisible || hasDashboardOverlay || hasAutoFocusedRef.current) return;
+    hasAutoFocusedRef.current = true;
+    const frameId = requestAnimationFrame(() => {
+      omniboxInputRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [isDashboardVisible, hasDashboardOverlay]);
+
+  useEffect(() => {
+    if (!isDashboardVisible || hasDashboardOverlay) return;
+    const handleSlashShortcut = (e) => {
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target;
+      const isTyping =
+        target instanceof HTMLElement &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (isTyping) return;
+      e.preventDefault();
+      omniboxInputRef.current?.focus();
+      omniboxInputRef.current?.select();
+    };
+    window.addEventListener('keydown', handleSlashShortcut);
+    return () => window.removeEventListener('keydown', handleSlashShortcut);
+  }, [isDashboardVisible, hasDashboardOverlay]);
+
+  const liveOmniboxTarget = resolveOmniboxInput(omniboxQuery);
+
+  const handleOmniboxSubmit = (e) => {
+    e.preventDefault();
+    const resolved = resolveOmniboxInput(omniboxQuery);
+    if (!resolved) return;
+
+    if (resolved.kind === 'local-file') {
+      if (window.location.protocol === 'chrome-extension:' && window.chrome?.tabs?.update) {
+        window.chrome.tabs.update({ url: resolved.url }, () => {
+          if (window.chrome?.runtime?.lastError) {
+            setOmniboxHint('Enable "Allow access to file URLs" for this extension in chrome://extensions.');
+          }
+        });
+        return;
+      }
+      setOmniboxHint('Chrome blocks direct file:// paths from https:// sites. Serve via localhost (e.g. localhost:5500) or use the Chrome extension.');
+      return;
+    }
+
+    setOmniboxHint('');
+    window.location.assign(resolved.url);
+  };
+
   let mainContent = null;
 
   if (isBanned) {
@@ -2618,29 +2918,71 @@ export default function App() {
           </div>
         </div>
 
-        {/* SEARCH BAR */}
+        {/* URL BAR / GOOGLE SEARCH */}
         <div className="w-full max-w-[260px] sm:max-w-sm md:max-w-md lg:max-w-lg shrink-0 mb-10 sm:mb-12">
-          <form action="https://www.google.com/search" method="GET" className="relative flex items-center group">
+          <form onSubmit={handleOmniboxSubmit} className="relative flex items-center group">
             <div className="absolute left-4 flex items-center pointer-events-none">
-              <Search className="h-4 w-4 text-white/40 group-focus-within:text-white/70 transition" />
+              {liveOmniboxTarget?.kind === 'url' || liveOmniboxTarget?.kind === 'local-file' ? (
+                <Globe className="h-4 w-4 text-blue-300/80 transition" />
+              ) : (
+                <Search className="h-4 w-4 text-white/40 group-focus-within:text-white/70 transition" />
+              )}
             </div>
             <input
+              ref={omniboxInputRef}
               type="text"
-              name="q"
-              placeholder="Search the web..."
+              value={omniboxQuery}
+              onChange={(e) => {
+                setOmniboxQuery(e.target.value);
+                if (omniboxHint) setOmniboxHint('');
+              }}
+              placeholder="Enter URL or search Google..."
               className="w-full pl-11 pr-[5rem] sm:pr-24 py-3 sm:py-3.5 bg-white/10 hover:bg-white/15 focus:bg-white/20 border border-white/15 hover:border-white/25 focus:border-white/35 text-white rounded-2xl outline-none backdrop-blur-xl shadow-xl transition-all text-sm placeholder:text-white/35 focus:ring-1 focus:ring-white/20"
               autoComplete="off"
+              spellCheck={false}
             />
-            <button type="submit" className="absolute right-1.5 flex items-center gap-1.5 bg-white/20 hover:bg-white/30 active:scale-95 border border-white/20 text-white rounded-xl px-3 py-2 text-xs font-semibold transition-all backdrop-blur-sm shadow tracking-wide">
-              <Search className="w-3 h-3" />
-              <span className="hidden sm:inline">Search</span>
+            <button
+              type="submit"
+              className="absolute right-1.5 flex items-center gap-1.5 bg-white/20 hover:bg-white/30 active:scale-95 border border-white/20 text-white rounded-xl px-3 py-2 text-xs font-semibold transition-all backdrop-blur-sm shadow tracking-wide cursor-pointer"
+            >
+              {liveOmniboxTarget?.kind === 'url' || liveOmniboxTarget?.kind === 'local-file' ? (
+                <>
+                  <ArrowRight className="w-3 h-3" />
+                  <span className="hidden sm:inline">Go</span>
+                </>
+              ) : (
+                <>
+                  <Search className="w-3 h-3" />
+                  <span className="hidden sm:inline">Search</span>
+                </>
+              )}
             </button>
           </form>
+
+          {omniboxHint && (
+            <div className="mt-2.5 flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-black/55 backdrop-blur-xl border border-amber-400/25 text-[11px] text-amber-200/90 shadow-lg">
+              <span>{omniboxHint}</span>
+              <button
+                type="button"
+                onClick={() => setOmniboxHint('')}
+                aria-label="Dismiss notice"
+                className="text-white/50 hover:text-white p-0.5 cursor-pointer bg-transparent border-none shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          )}
         </div>
 
         {/* APP LINKS */}
         <div className="flex flex-wrap justify-center gap-4 sm:gap-5 md:gap-6 max-w-[95vw] sm:max-w-2xl md:max-w-3xl lg:max-w-4xl w-full shrink-0">
-          <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCenter}
+            onDragStart={handleDragStart}
+            onDragEnd={handleDragEnd}
+            onDragCancel={handleDragCancel}
+          >
             <SortableContext items={links.map(link => link.id)} strategy={rectSortingStrategy}>
               {links.map((link) => (
                 <SortableLink
@@ -2723,11 +3065,20 @@ export default function App() {
                   <div className="absolute bottom-full right-0 mb-2 w-64 bg-[#0f0f0f]/95 backdrop-blur-2xl border border-white/10 rounded-2xl shadow-2xl overflow-hidden z-50 animate-in fade-in zoom-in-95 duration-200">
                     
                     {/* Header */}
-                    <div className="px-4 py-3 border-b border-white/8 bg-gradient-to-r from-blue-500/10 to-purple-500/10">
+                    <div className="px-4 py-3 border-b border-white/8 bg-gradient-to-r from-blue-500/10 to-purple-500/10 flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <Settings className="w-4 h-4 text-blue-400" />
                         <h3 className="text-sm font-semibold text-white">Settings</h3>
                       </div>
+                      {isEmailVerified && (
+                        <span
+                          title={user?.email || 'Verified Premium User'}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-semibold tracking-wide text-white bg-gradient-to-r from-purple-600 via-violet-500 to-fuchsia-500 shadow-sm shadow-purple-500/30 border border-purple-300/25 shrink-0"
+                        >
+                          <Sparkles className="w-2.5 h-2.5" />
+                          Premium User
+                        </span>
+                      )}
                     </div>
 
                     {/* App Update Section */}
@@ -2799,18 +3150,13 @@ export default function App() {
                           Verify Account
                         </button>
                       </div>
-                    ) : (
-                      <div className="px-4 py-1.5 border-b border-white/8 bg-green-500/5 flex items-center gap-1.5">
-                        <div className="w-1.5 h-1.5 rounded-full bg-green-400" />
-                        <span className="text-[9px] text-green-300 font-medium truncate">Premium Unlocked ({user?.email})</span>
-                      </div>
-                    )}
+                    ) : null}
 
                     {/* Name Section */}
-                    <div className="px-4 py-3 border-b border-white/8">
-                      <label className="block text-[10px] font-medium text-white/40 uppercase tracking-wider mb-2">Display Name</label>
+                    <div className="px-4 py-2.5 border-b border-white/8 flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-medium text-white/40 uppercase tracking-wider shrink-0">Display Name</span>
                       {editingName ? (
-                        <div className="flex gap-2">
+                        <div className="flex items-center gap-1.5 flex-1 justify-end min-w-0">
                           <input
                             type="text"
                             value={tempName}
@@ -2826,28 +3172,32 @@ export default function App() {
                             }}
                             autoFocus
                             placeholder="Your name"
-                            className="flex-1 bg-white/5 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white outline-none focus:border-blue-500/50 transition"
+                            className="w-full max-w-[110px] bg-white/8 border border-white/15 rounded-lg px-2 py-1 text-xs text-white outline-none focus:border-purple-400/60 transition"
                           />
                           <button
+                            type="button"
                             onClick={() => {
                               setUserName(tempName.trim() || userName);
                               setEditingName(false);
                             }}
-                            className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 rounded-lg text-xs font-medium text-white transition cursor-pointer"
+                            aria-label="Save display name"
+                            className="p-1 bg-purple-600 hover:bg-purple-500 rounded-lg text-white transition cursor-pointer shrink-0"
                           >
-                            <Check className="w-3.5 h-3.5" />
+                            <Check className="w-3 h-3" />
                           </button>
                         </div>
                       ) : (
                         <button
+                          type="button"
                           onClick={() => {
                             setTempName(userName);
                             setEditingName(true);
                           }}
-                          className="w-full flex items-center justify-between px-3 py-2 bg-white/5 hover:bg-white/8 border border-white/8 rounded-lg transition cursor-pointer group"
+                          title="Click to edit display name"
+                          className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg hover:bg-white/8 text-xs font-medium text-white/90 hover:text-white transition cursor-pointer group min-w-0 bg-transparent border-none"
                         >
-                          <span className="text-sm text-white/80 truncate">{userName || 'Set your name'}</span>
-                          <Pencil className="w-3.5 h-3.5 text-white/30 group-hover:text-white/60 transition shrink-0" />
+                          <span className="truncate max-w-[110px]">{userName || 'Set name'}</span>
+                          <Pencil className="w-3 h-3 text-purple-300/70 group-hover:text-purple-200 transition shrink-0" />
                         </button>
                       )}
                     </div>
@@ -2856,65 +3206,49 @@ export default function App() {
                     {customBg && (
                       <div className="px-4 py-3 space-y-2 border-b border-white/8">
                         <label className="block text-[10px] font-medium text-white/40 uppercase tracking-wider mb-2">Custom Background</label>
-                        
-                        <button
-                          onClick={() => {
-                            setCustomBgBlur(!customBgBlur);
-                          }}
-                          className="w-full text-left px-3 py-2 rounded-lg transition-colors flex items-center justify-between text-xs text-white/80 hover:bg-white/5 cursor-pointer"
-                        >
-                          <span className="flex items-center gap-2">
-                            <div className="w-1.5 h-1.5 rounded-full bg-pink-400" />
-                            Blur Background
-                          </span>
-                          <div className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all ${customBgBlur ? 'bg-pink-500 text-white' : 'bg-white/10 text-white/40'}`}>
-                            {customBgBlur ? 'ON' : 'OFF'}
-                          </div>
-                        </button>
+                        <ElasticToggleButton
+                          label="Blur Background"
+                          checked={customBgBlur}
+                          onToggle={() => setCustomBgBlur(!customBgBlur)}
+                          activeTrackClass="bg-pink-500"
+                          compact={false}
+                        />
                       </div>
                     )}
 
                     {/* Clock Settings */}
-                    <div className="px-4 py-3 space-y-2">
-                      <label className="block text-[10px] font-medium text-white/40 uppercase tracking-wider mb-2">Clock Display</label>
-                      
-                      <button
-                        onClick={() => {
-                          if (!isEmailVerified) {
-                            alert("Please verify/register your email in Settings to customize clock format!");
-                            return;
-                          }
-                          setIs24Hour(!is24Hour);
-                        }}
-                        className={`w-full text-left px-3 py-2 rounded-lg transition-colors flex items-center justify-between text-xs text-white/80 group ${!isEmailVerified ? 'opacity-40 cursor-not-allowed bg-transparent' : 'hover:bg-white/5 cursor-pointer'}`}
-                      >
-                        <span className="flex items-center gap-2">
-                          <div className="w-1.5 h-1.5 rounded-full bg-blue-400" />
-                          24-Hour Format {!isEmailVerified && '🔒'}
-                        </span>
-                        <div className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all ${is24Hour && isEmailVerified ? 'bg-blue-500 text-white' : 'bg-white/10 text-white/40'}`}>
-                          {is24Hour && isEmailVerified ? 'ON' : 'OFF'}
-                        </div>
-                      </button>
-                      
-                      <button
-                        onClick={() => {
-                          if (!isEmailVerified) {
-                            alert("Please verify/register your email in Settings to customize clock format!");
-                            return;
-                          }
-                          setShowSeconds(!showSeconds);
-                        }}
-                        className={`w-full text-left px-3 py-2 rounded-lg transition-colors flex items-center justify-between text-xs text-white/80 group ${!isEmailVerified ? 'opacity-40 cursor-not-allowed bg-transparent' : 'hover:bg-white/5 cursor-pointer'}`}
-                      >
-                        <span className="flex items-center gap-2">
-                          <div className="w-1.5 h-1.5 rounded-full bg-purple-400" />
-                          Show Seconds {!isEmailVerified && '🔒'}
-                        </span>
-                        <div className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all ${showSeconds && isEmailVerified ? 'bg-purple-500 text-white' : 'bg-white/10 text-white/40'}`}>
-                          {showSeconds && isEmailVerified ? 'ON' : 'OFF'}
-                        </div>
-                      </button>
+                    <div className="px-4 py-2.5">
+                      <label className="block text-[10px] font-medium text-white/40 uppercase tracking-wider mb-2">Clock</label>
+                      <div className="grid grid-cols-2 gap-2">
+                        <ElasticToggleButton
+                          label={isEmailVerified ? '24H' : '24H 🔒'}
+                          checked={is24Hour && isEmailVerified}
+                          disabled={!isEmailVerified}
+                          onToggle={() => {
+                            if (!isEmailVerified) {
+                              alert("Please verify/register your email in Settings to customize clock format!");
+                              return;
+                            }
+                            setIs24Hour(!is24Hour);
+                          }}
+                          activeCardClass="bg-blue-500/15 border-blue-400/40"
+                          activeTrackClass="bg-blue-500"
+                        />
+                        <ElasticToggleButton
+                          label={isEmailVerified ? 'Seconds' : 'Sec 🔒'}
+                          checked={showSeconds && isEmailVerified}
+                          disabled={!isEmailVerified}
+                          onToggle={() => {
+                            if (!isEmailVerified) {
+                              alert("Please verify/register your email in Settings to customize clock format!");
+                              return;
+                            }
+                            setShowSeconds(!showSeconds);
+                          }}
+                          activeCardClass="bg-purple-500/15 border-purple-400/40"
+                          activeTrackClass="bg-purple-500"
+                        />
+                      </div>
                     </div>
 
                   </div>

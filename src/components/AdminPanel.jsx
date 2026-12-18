@@ -1,9 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { CloudSun, Image as ImageIcon, Plus, Trash2, X, ShieldCheck, Users, ArrowLeft, Edit2, Loader2, Activity, Clock, Ban, UserCheck, Search, MoreVertical, Star, Link as LinkIcon, CheckCircle2, CheckCircle, Sparkles, Quote } from 'lucide-react';
 import { doc, setDoc, getDoc, collection, getDocs, deleteDoc, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase'; 
 import Swal from 'sweetalert2';
-import { getTodayStr } from '../utils';
+import { getTodayStr, hasValidGeoCoords, normalizeGeoEntry, resolveIpLocation } from '../utils';
+import LiveLoginMap from './LiveLoginMap';
 
 const MOTIVATIONAL_QUOTES = [
   "The only way to do great work is to love what you do.",
@@ -682,14 +683,11 @@ const AdminPanel = ({ onBack }) => {
     }
   });
 
-  const getIpInfo = (ip) => {
-    const info = ipLocations[ip];
-    if (!info) return null;
-    if (typeof info === 'string') {
-      return { cityCountry: info, lat: null, lng: null };
-    }
-    return info;
-  };
+  const getIpInfo = useCallback((ip) => normalizeGeoEntry(ipLocations[ip]), [ipLocations]);
+  const [isRefreshingMap, setIsRefreshingMap] = useState(false);
+  const attemptedIpsRef = useRef(new Set());
+  const ipLocationsRef = useRef(ipLocations);
+  ipLocationsRef.current = ipLocations;
   
   const [globalQuotes, setGlobalQuotes] = useState([]);
   const [newQuote, setNewQuote] = useState('');
@@ -768,129 +766,93 @@ const AdminPanel = ({ onBack }) => {
     return () => document.removeEventListener('mousedown', handler);
   }, [openMenuId]);
 
-  useEffect(() => {
-    const fetchUsers = async () => {
-      try {
-        const querySnapshot = await getDocs(collection(db, "users"));
-        const usersData = [];
-        querySnapshot.forEach((doc) => {
-          const data = doc.data();
-          if (!data.deleted) {
-            usersData.push({ id: doc.id, ...data });
-          }
-        });
-        setUsersList(usersData);
-      } catch (error) { console.error("Error fetching users:", error); } finally { setLoading(false); }
-    };
-    fetchUsers();
+  const fetchUsers = useCallback(async () => {
+    try {
+      const querySnapshot = await getDocs(collection(db, "users"));
+      const usersData = [];
+      querySnapshot.forEach((docSnap) => {
+        const data = docSnap.data();
+        if (!data.deleted) {
+          usersData.push({ id: docSnap.id, ...data });
+        }
+      });
+      setUsersList(usersData);
+    } catch (error) {
+      console.error("Error fetching users:", error);
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
-  // Throttled & cached client IP geolocation fetcher
+  useEffect(() => {
+    fetchUsers();
+  }, [fetchUsers]);
+
+  const handleRefreshMap = useCallback(async () => {
+    setIsRefreshingMap(true);
+    attemptedIpsRef.current.clear();
+    await fetchUsers();
+    setIsRefreshingMap(false);
+  }, [fetchUsers]);
+
+  // Prioritized, throttled & cached IP geolocation fetcher (active today users first)
   useEffect(() => {
     if (loading || !usersList.length) return;
-    
-    const unresolved = usersList
-      .map(u => u.ipAddress)
-      .filter(ip => !!ip)
-      .filter(ip => {
-        const cached = ipLocations[ip];
-        if (!cached) return true;
-        if (typeof cached === 'string') return true;
-        if (cached.lat === undefined || cached.lng === undefined || cached.lat === null || cached.lng === null) return true;
-        return false;
-      });
-      
-    if (unresolved.length === 0) return;
-    
-    const uniqueUnresolved = [...new Set(unresolved)];
-    let isMounted = true;
-    
+
+    const todayStr = getTodayStr();
+    const seen = new Set();
+    const activeIps = [];
+    const inactiveIps = [];
+
+    for (const u of usersList) {
+      const ip = typeof u.ipAddress === 'string' ? u.ipAddress.trim() : '';
+      if (!ip || seen.has(ip)) continue;
+      seen.add(ip);
+
+      if (hasValidGeoCoords(ipLocationsRef.current[ip]) || attemptedIpsRef.current.has(ip)) {
+        continue;
+      }
+
+      if (u.loginDates?.includes(todayStr)) {
+        activeIps.push(ip);
+      } else {
+        inactiveIps.push(ip);
+      }
+    }
+
+    const queue = [...activeIps, ...inactiveIps];
+    if (queue.length === 0) return;
+
+    const controller = new AbortController();
+
     const resolveAll = async () => {
-      for (const ip of uniqueUnresolved) {
-        if (!isMounted) break;
-        let locString = '';
-        let lat = null;
-        let lng = null;
-        let success = false;
+      for (const ip of queue) {
+        if (controller.signal.aborted) break;
+        attemptedIpsRef.current.add(ip);
 
-        // 1. Try freeipapi.com
-        try {
-          const res = await fetch(`https://freeipapi.com/api/json/${ip}`);
-          if (res.ok) {
-            const data = await res.json();
-            locString = data.cityName && data.countryName 
-              ? `${data.cityName}, ${data.countryName}`
-              : data.countryName || 'Unknown Location';
-            lat = data.latitude;
-            lng = data.longitude;
-            success = true;
-          }
-        } catch (err) {
-          console.warn(`freeipapi.com failed for ${ip}, trying fallback...`, err);
-        }
-
-        // 2. Try ipwho.is (gorgeous fallback, CORS-enabled, HTTPS)
-        if (!success || lat === null || lng === null) {
-          try {
-            const res = await fetch(`https://ipwho.is/${ip}`);
-            if (res.ok) {
-              const data = await res.json();
-              if (data.success) {
-                locString = data.city && data.country
-                  ? `${data.city}, ${data.country}`
-                  : data.country || 'Unknown Location';
-                lat = data.latitude;
-                lng = data.longitude;
-                success = true;
-              }
-            }
-          } catch (err) {
-            console.warn(`ipwho.is fallback failed for ${ip}, trying secondary fallback...`, err);
-          }
-        }
-
-        // 3. Try ipapi.co (failsafe)
-        if (!success || lat === null || lng === null) {
-          try {
-            const res = await fetch(`https://ipapi.co/${ip}/json/`);
-            if (res.ok) {
-              const data = await res.json();
-              locString = data.city && data.country_name
-                ? `${data.city}, ${data.country_name}`
-                : data.country_name || 'Unknown Location';
-              lat = data.latitude;
-              lng = data.longitude;
-              success = true;
-            }
-          } catch (err) {
-            console.error(`ipapi.co fallback failed for ${ip}`, err);
-          }
-        }
-
-        if (success && lat !== null && lng !== null) {
-          if (isMounted) {
-            setIpLocations(prev => {
-              const updated = { 
-                ...prev, 
-                [ip]: {
-                  cityCountry: locString,
-                  lat: lat,
-                  lng: lng
-                }
-              };
+        const resolved = await resolveIpLocation(ip, controller.signal);
+        if (resolved && !controller.signal.aborted) {
+          setIpLocations((prev) => {
+            const updated = { ...prev, [ip]: resolved };
+            try {
               localStorage.setItem('resolved_ip_locations', JSON.stringify(updated));
-              return updated;
-            });
-          }
+            } catch {
+              // Ignore localStorage quota errors
+            }
+            return updated;
+          });
         }
-        await new Promise(r => setTimeout(r, 300));
+
+        if (!controller.signal.aborted) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
       }
     };
-    
+
     resolveAll();
-    
+
     return () => {
-      isMounted = false;
+      controller.abort();
     };
   }, [usersList, loading]);
 
@@ -1103,68 +1065,12 @@ const AdminPanel = ({ onBack }) => {
               </div>
 
               {/* World Map Section for Live Logins Today */}
-              <div className="bg-white/4 border border-white/8 rounded-3xl p-5 space-y-4">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                      <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
-                      Live Logins Today
-                    </h3>
-                    <p className="text-[11px] text-white/40 mt-0.5">Real-time geographical distribution of active users</p>
-                  </div>
-                  <span className="text-[10px] font-bold bg-cyan-500/20 text-cyan-300 px-2.5 py-0.5 rounded-full border border-cyan-500/30">
-                    {usersList.filter(u => u.loginDates?.includes(getTodayStr())).length} Active Today
-                  </span>
-                </div>
-                
-                <div className="relative w-full aspect-[2/1] bg-[#07070a] border border-white/5 rounded-2xl overflow-hidden">
-                  <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,_var(--tw-gradient-stops))] from-cyan-950/10 via-transparent to-transparent pointer-events-none" />
-                  
-                  {/* Styled vector map background */}
-                  <img 
-                    src="/world.svg" 
-                    alt="World Map" 
-                    className="absolute inset-0 w-full h-full object-cover opacity-[0.15] select-none pointer-events-none filter invert"
-                  />
-                  
-                  {/* Grid overlay styling to look futuristic / cyber-punk */}
-                  <div className="absolute inset-0 opacity-[0.02] bg-[linear-gradient(to_right,#808080_1px,transparent_1px),linear-gradient(to_bottom,#808080_1px,transparent_1px)] bg-[size:14px_24px] pointer-events-none" />
-
-                  {/* Render dots for active users today with geocoded IP coordinates */}
-                  {usersList
-                    .filter(u => u.loginDates?.includes(getTodayStr()))
-                    .map(u => {
-                      const ipInfo = getIpInfo(u.ipAddress);
-                      if (!ipInfo || ipInfo.lat === undefined || ipInfo.lng === undefined || ipInfo.lat === null || ipInfo.lng === null) return null;
-                      
-                      // Convert lat/lng to percentage coordinates adjusted for the local SVG's viewBox (30.767 241.591 784.077 458.627)
-                      const x_px = 408 + (ipInfo.lng * 2.311);
-                      const y_px = 534 - (ipInfo.lat * 3.214);
-                      const leftPercent = ((x_px - 30.767) / 784.077) * 100;
-                      const topPercent = ((y_px - 241.591) / 458.627) * 100;
-                      
-                      return (
-                        <div 
-                          key={u.id}
-                          className="absolute w-3 h-3 group z-20 -translate-x-1/2 -translate-y-1/2 cursor-pointer"
-                          style={{ left: `${leftPercent}%`, top: `${topPercent}%` }}
-                        >
-                          {/* Pulsing ring */}
-                          <div className="absolute -inset-1.5 w-6 h-6 bg-cyan-400/20 rounded-full animate-ping opacity-60" />
-                          <div className="w-3 h-3 bg-cyan-400 border-2 border-white rounded-full shadow-lg shadow-cyan-500/50" />
-                          
-                          {/* Tooltip on hover */}
-                          <div className="pointer-events-none absolute bottom-5 left-1/2 -translate-x-1/2 bg-[#09090b]/95 backdrop-blur-xl border border-white/10 rounded-xl px-3 py-2 text-[10px] text-white whitespace-nowrap shadow-2xl opacity-0 group-hover:opacity-100 transition-opacity duration-200 z-50">
-                            <p className="font-semibold text-white">{u.userName || 'Anonymous User'}</p>
-                            {u.email && <p className="text-white/40 text-[9px] font-mono">{u.email}</p>}
-                            <p className="text-white/50 text-[9px] font-mono mt-0.5">{u.ipAddress}</p>
-                            <p className="text-cyan-400 text-[9px] mt-0.5 font-medium">📍 {ipInfo.cityCountry}</p>
-                          </div>
-                        </div>
-                      );
-                    })}
-                </div>
-              </div>
+              <LiveLoginMap
+                activeUsers={usersList.filter(u => u.loginDates?.includes(getTodayStr()))}
+                getIpInfo={getIpInfo}
+                onRefresh={handleRefreshMap}
+                isRefreshing={isRefreshingMap}
+              />
 
               {/* Sub-tabs for User Classification */}
               <div className="flex gap-2 p-1 bg-white/5 border border-white/8 rounded-2xl w-full max-w-xl overflow-x-auto shrink-0 scrollbar-none">
