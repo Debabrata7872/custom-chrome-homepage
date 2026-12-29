@@ -98,11 +98,6 @@
     overflow-x: hidden;
   }
 
-  /* Optimize font sizes for mobile */
-  h1 {
-    font-size: 1.5rem !important;
-  }
-
   h2 {
     font-size: 1.25rem !important;
   }

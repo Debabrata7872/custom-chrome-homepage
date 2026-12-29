@@ -36,6 +36,6 @@ export default async function handler(req, res) {
     sendJson(res, 200, { ok: true, otpToken });
   } catch (err) {
     console.error('send-otp failed:', err);
-    sendJson(res, 500, { error: err?.message || 'Failed to send verification code.' });
+    sendJson(res, 500, { error: 'Could not send the verification code right now. Please try again.' });
   }
 }

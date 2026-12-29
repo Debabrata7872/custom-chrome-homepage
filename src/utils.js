@@ -356,3 +356,205 @@ export function resolveOmniboxInput(rawInput) {
 
   return { kind: 'search', url: `https://www.google.com/search?q=${encodeURIComponent(trimmed)}` };
 }
+
+/**
+ * Normalizes a shortcut URL from Add/Edit modals using omnibox rules (supporting localhost, softech-2/, and bare domains).
+ */
+export function normalizeShortcutUrl(rawUrl) {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) return '';
+
+  const resolved = resolveOmniboxInput(trimmed);
+  if (resolved && (resolved.kind === 'url' || resolved.kind === 'local-file')) {
+    return resolved.url;
+  }
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+}
+
+const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+function getUtcDayIndex(dateStr) {
+  if (!ISO_DATE_REGEX.test(dateStr)) {
+    return Math.floor(Date.now() / 86400000);
+  }
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return Math.floor(Date.UTC(y, m - 1, d) / 86400000);
+}
+
+function isDateRangeActiveOnDate(fromDate, toDate, repeatYearly, dateStr = getTodayStr()) {
+  if (!ISO_DATE_REGEX.test(dateStr) || !ISO_DATE_REGEX.test(fromDate) || !ISO_DATE_REGEX.test(toDate)) {
+    return false;
+  }
+
+  if (!repeatYearly) {
+    return dateStr >= fromDate && dateStr <= toDate;
+  }
+
+  const fromMD = fromDate.slice(5);
+  const toMD = toDate.slice(5);
+  const targetMD = dateStr.slice(5);
+
+  if (fromMD <= toMD) {
+    return targetMD >= fromMD && targetMD <= toMD;
+  }
+  return targetMD >= fromMD || targetMD <= toMD;
+}
+
+function getDateRangeStatus(fromDate, toDate, repeatYearly, todayStr, isActive) {
+  if (isActive) return 'active';
+  if (repeatYearly) return 'upcoming';
+  if (fromDate && todayStr < fromDate) return 'upcoming';
+  return 'expired';
+}
+
+/**
+ * Returns true if a scheduled temporary quote is active on dateStr (YYYY-MM-DD).
+ * Supports both one-time ranges and yearly repeating ranges (including Dec->Jan wrap).
+ */
+export function isScheduledQuoteActiveOnDate(item, dateStr = getTodayStr()) {
+  if (!item || typeof item.text !== 'string' || !item.text.trim()) return false;
+  return isDateRangeActiveOnDate(item.fromDate, item.toDate, item.repeatYearly, dateStr);
+}
+
+/**
+ * Returns lifecycle status ('active' | 'upcoming' | 'expired') for a scheduled quote.
+ */
+export function getScheduledQuoteStatus(item, todayStr = getTodayStr()) {
+  if (isScheduledQuoteActiveOnDate(item, todayStr)) return 'active';
+  if (item?.repeatYearly) return 'upcoming';
+  if (item?.fromDate && todayStr < item.fromDate) return 'upcoming';
+  return 'expired';
+}
+
+/**
+ * Built-in celebration effects for Special Days (add new effect IDs here as needed).
+ */
+export const CELEBRATION_EFFECTS = [
+  { id: 'fireworks', label: 'Fireworks', description: 'Bursting festival rockets across the sky' },
+  { id: 'confetti', label: 'Confetti', description: 'Colorful celebration ribbons falling down' },
+  { id: 'snowfall', label: 'Snowfall', description: 'Soft drifting winter snowflakes' },
+  { id: 'sparkles', label: 'Sparkles', description: 'Warm floating golden glints' },
+  { id: 'none', label: 'Banner Only', description: 'Show the wish card without animation' }
+];
+
+const CELEBRATION_EFFECT_IDS = new Set(CELEBRATION_EFFECTS.map((effect) => effect.id));
+
+export function normalizeCelebrationEffect(effectId) {
+  return CELEBRATION_EFFECT_IDS.has(effectId) ? effectId : 'fireworks';
+}
+
+export function isSpecialDayActiveOnDate(item, dateStr = getTodayStr()) {
+  if (!item || typeof item.title !== 'string' || !item.title.trim()) return false;
+  return isDateRangeActiveOnDate(item.fromDate, item.toDate, item.repeatYearly, dateStr);
+}
+
+export function getSpecialDayStatus(item, todayStr = getTodayStr()) {
+  if (isSpecialDayActiveOnDate(item, todayStr)) return 'active';
+  return getDateRangeStatus(item?.fromDate, item?.toDate, item?.repeatYearly, todayStr, false);
+}
+
+export function getSpecialDaySeenKey(item, todayStr = getTodayStr()) {
+  if (item?.frequency === 'always') return null;
+  const safeId = item?.id || item?.fromDate || 'special';
+  if (item?.frequency === 'daily') {
+    return `celebration_seen_${safeId}_${todayStr}`;
+  }
+  if (!item?.repeatYearly) {
+    return `celebration_seen_${safeId}_${item?.fromDate || 'once'}`;
+  }
+
+  const fromMD = ISO_DATE_REGEX.test(item.fromDate) ? item.fromDate.slice(5) : '';
+  const toMD = ISO_DATE_REGEX.test(item.toDate) ? item.toDate.slice(5) : '';
+  const targetMD = ISO_DATE_REGEX.test(todayStr) ? todayStr.slice(5) : '';
+  const baseYear = Number(todayStr.slice(0, 4)) || new Date().getFullYear();
+  const cycleYear = fromMD > toMD && targetMD <= toMD ? baseYear - 1 : baseYear;
+  return `celebration_seen_${safeId}_${cycleYear}`;
+}
+
+export function resolveActiveSpecialDay(specialDays, todayStr = getTodayStr()) {
+  if (!Array.isArray(specialDays) || specialDays.length === 0) return null;
+
+  const activeItems = specialDays.filter(
+    (item) => item?.enabled !== false && isSpecialDayActiveOnDate(item, todayStr)
+  );
+  if (activeItems.length === 0) return null;
+
+  // Prefer the most specific (shortest) matching window when multiple special days overlap
+  activeItems.sort((a, b) => {
+    const spanA = Math.max(0, getUtcDayIndex(a.toDate) - getUtcDayIndex(a.fromDate));
+    const spanB = Math.max(0, getUtcDayIndex(b.toDate) - getUtcDayIndex(b.fromDate));
+    return spanA - spanB;
+  });
+
+  return activeItems[0];
+}
+
+/**
+ * Formats YYYY-MM-DD with explicit year for admin display (e.g. "25 Dec 2026").
+ */
+export function formatQuoteDateLabel(dateStr) {
+  if (!ISO_DATE_REGEX.test(dateStr)) return dateStr || '';
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString(undefined, {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC'
+  });
+}
+
+/**
+ * Resolves today's homepage quote with priority:
+ * 1) Manual "Select for Today" override, 2) Active scheduled/temporary quotes, 3) Rotating quotes.
+ */
+export function resolveActiveHomepageQuote(settings, todayStr = getTodayStr(), fallbackQuotes = []) {
+  const featured = settings?.featuredQuote;
+  if (featured && featured.date === todayStr && typeof featured.text === 'string' && featured.text.trim()) {
+    return {
+      text: featured.text.trim(),
+      source: 'featured',
+      quoteIndex: -1,
+      scheduledId: null
+    };
+  }
+
+  const dayIndex = getUtcDayIndex(todayStr);
+  const scheduled = Array.isArray(settings?.scheduledQuotes)
+    ? settings.scheduledQuotes.filter((q) => isScheduledQuoteActiveOnDate(q, todayStr))
+    : [];
+
+  if (scheduled.length > 0) {
+    const picked = scheduled[dayIndex % scheduled.length];
+    return {
+      text: picked.text.trim(),
+      source: 'scheduled',
+      quoteIndex: -1,
+      scheduledId: picked.id || null
+    };
+  }
+
+  const cloudPool = Array.isArray(settings?.quotes)
+    ? settings.quotes.filter((q) => typeof q === 'string' && q.trim())
+    : [];
+
+  if (cloudPool.length > 0) {
+    const idx = dayIndex % cloudPool.length;
+    return {
+      text: cloudPool[idx].trim(),
+      source: 'rotating',
+      quoteIndex: idx,
+      scheduledId: null
+    };
+  }
+
+  if (fallbackQuotes.length > 0) {
+    return {
+      text: fallbackQuotes[dayIndex % fallbackQuotes.length],
+      source: 'fallback',
+      quoteIndex: -1,
+      scheduledId: null
+    };
+  }
+
+  return { text: '', source: 'fallback', quoteIndex: -1, scheduledId: null };
+}

@@ -32,6 +32,6 @@ export default async function handler(req, res) {
     sendJson(res, 200, { ok: true });
   } catch (err) {
     console.error('reset-password failed:', err);
-    sendJson(res, 500, { error: err?.message || 'Failed to update password.' });
+    sendJson(res, 500, { error: 'Could not update your password right now. Please try again.' });
   }
 }

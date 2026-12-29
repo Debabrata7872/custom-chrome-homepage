@@ -21,8 +21,9 @@ export default async function handler(req, res) {
 
     const targetUrl = resolveContinueUrl(req.body?.continueUrl, req.headers?.origin);
     if (!targetUrl) {
+      console.error('send-magic-link missing valid continueUrl / APP_URL.');
       sendJson(res, 400, {
-        error: 'APP_URL (or VITE_APP_URL) must be set to an http(s) URL for Magic Link sign-in.'
+        error: 'Sign-in links are temporarily unavailable. Please try again later.'
       });
       return;
     }
@@ -43,6 +44,6 @@ export default async function handler(req, res) {
     sendJson(res, 200, { ok: true });
   } catch (err) {
     console.error('send-magic-link failed:', err);
-    sendJson(res, 500, { error: err?.message || 'Failed to send Magic Link email.' });
+    sendJson(res, 500, { error: 'Could not send the sign-in link right now. Please try again.' });
   }
 }

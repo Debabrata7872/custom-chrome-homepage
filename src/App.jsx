@@ -15,10 +15,11 @@ import { CSS } from '@dnd-kit/utilities';
 // --- Custom Components ---
 import AdminPanel from './components/AdminPanel';
 import SortableLink from './components/SortableLink';
+import CelebrationOverlay from './components/CelebrationOverlay';
 
 // --- Constants & Utils ---
 import { ADMIN_EMAIL, MAX_LINKS } from './constants';
-import { getTodayStr, compressImage, cacheRemoteImage, fetchPublicIp, resolveOmniboxInput } from './utils';
+import { getTodayStr, compressImage, cacheRemoteImage, fetchPublicIp, resolveOmniboxInput, normalizeShortcutUrl, resolveActiveHomepageQuote, resolveActiveSpecialDay, getSpecialDaySeenKey } from './utils';
 import DEFAULT_BG_IMAGE from './assets/default-bg.jpg';
 
 const CACHED_BG_URL_KEY = 'cachedBgUrl';
@@ -36,32 +37,50 @@ const postAuthApi = async (endpoint, payload) => {
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(data.error || `Request failed (${response.status})`);
+    throw new Error(data.error || 'Something went wrong. Please try again.');
   }
   return data;
 };
 
 const AUTH_ERROR_MESSAGES = {
   'auth/wrong-password': 'Wrong password. Please try again.',
+  'auth/invalid-credential': 'Invalid sign-in details. Please try again.',
   'auth/user-not-found': 'No account found with this email.',
   'auth/invalid-email': 'Please enter a valid email address.',
-  'auth/too-many-requests': 'Too many failed attempts. Please try again later or reset your password.',
+  'auth/email-already-in-use': 'This email is already registered. Please sign in with your password or Google.',
+  'auth/credential-already-in-use': 'This account is already registered. Please sign in to it instead.',
+  'auth/account-exists-with-different-credential': 'This email is linked to another sign-in method. Please try that option instead.',
+  'auth/popup-closed-by-user': 'Sign-in was cancelled. You can try again anytime.',
+  'auth/cancelled-popup-request': 'Sign-in was cancelled. Please try again.',
+  'auth/popup-blocked': 'Pop-up was blocked by your browser. Please allow pop-ups and try again.',
+  'auth/too-many-requests': 'Too many failed attempts. Please wait a moment and try again.',
   'auth/user-disabled': 'This account has been disabled.',
-  'auth/weak-password': 'Password is too weak.',
-  'auth/network-request-failed': 'Network error. Please check your internet connection.',
+  'auth/weak-password': 'Password is too weak. Please choose a stronger one.',
+  'auth/network-request-failed': 'Connection issue. Please check your internet and try again.',
   'auth/invalid-action-code': 'This sign-in link has expired or already been used.',
-  'auth/expired-action-code': 'This sign-in link has expired. Please request a new one.'
+  'auth/expired-action-code': 'This sign-in link has expired. Please request a new one.',
+  'auth/requires-recent-login': 'Please sign in again to complete this action.',
+  'auth/unauthorized-domain': 'Sign-in is not available from this address right now.',
+  'auth/operation-not-allowed': 'This sign-in option is currently unavailable.',
+  'auth/operation-not-supported-in-this-environment': 'Sign-in is not supported in this browser window.',
+  'auth/web-storage-unsupported': 'Please enable cookies and browser storage to sign in.',
+  'auth/internal-error': 'Something went wrong while connecting. Please try again.'
 };
+
+const TECHNICAL_ERROR_PATTERN = /firebase|firestore|vite_|app_url|\benv\b|access token|redirect url|failed to fetch|networkerror|typeerror|syntaxerror|json|request failed|oauth|chromium|stack|permission|quota|econn|enotfound|smtp|socket|timeout|err_/i;
 
 const formatFirebaseAuthError = (err, fallback = 'Something went wrong. Please try again.') => {
   if (err?.code && AUTH_ERROR_MESSAGES[err.code]) {
     return AUTH_ERROR_MESSAGES[err.code];
   }
-  const cleaned = (err?.message || '')
+  if (typeof err?.code === 'string' && err.code.startsWith('auth/')) {
+    return fallback;
+  }
+  const cleaned = (typeof err === 'string' ? err : err?.message || '')
     .replace(/^Firebase:\s*/i, '')
     .replace(/\s*\(auth\/[^)]+\)\.?$/i, '')
     .trim();
-  if (!cleaned || /^Error\.?$/i.test(cleaned)) {
+  if (!cleaned || /^Error\.?$/i.test(cleaned) || TECHNICAL_ERROR_PATTERN.test(cleaned)) {
     return fallback;
   }
   return cleaned;
@@ -356,12 +375,16 @@ const DEFAULT_LINKS = [
 ];
 
 // ── Sortable Task Item ──────────────────────────────────────────────────────
-function SortableTaskItem({ task, editingTaskId, editingTaskText, setEditingTaskText, startEditTask, saveEditTask, toggleTask, deleteTask }) {
+function SortableTaskItem({ task, editingTaskId, editingTaskText, setEditingTaskText, startEditTask, saveEditTask, cancelEditTask, toggleTask, deleteTask }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: task.id });
   const inputRef = useRef(null);
+  const skipBlurSaveRef = useRef(false);
 
   useEffect(() => {
-    if (editingTaskId === task.id) inputRef.current?.focus();
+    if (editingTaskId === task.id) {
+      skipBlurSaveRef.current = false;
+      inputRef.current?.focus();
+    }
   }, [editingTaskId, task.id]);
 
   const style = { transform: CSS.Transform.toString(transform), transition, opacity: isDragging ? 0.4 : 1 };
@@ -401,10 +424,19 @@ function SortableTaskItem({ task, editingTaskId, editingTaskText, setEditingTask
             ref={inputRef}
             value={editingTaskText}
             onChange={(e) => setEditingTaskText(e.target.value)}
-            onBlur={() => saveEditTask(task.id)}
+            onBlur={() => {
+              if (skipBlurSaveRef.current) {
+                skipBlurSaveRef.current = false;
+                return;
+              }
+              saveEditTask(task.id);
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') saveEditTask(task.id);
-              if (e.key === 'Escape') { setEditingTaskText(''); /* reset */ }
+              if (e.key === 'Escape') {
+                skipBlurSaveRef.current = true;
+                cancelEditTask();
+              }
             }}
             className="w-full bg-white/10 border border-blue-400/50 rounded-lg px-2 py-0.5 text-sm text-white outline-none"
           />
@@ -422,7 +454,7 @@ function SortableTaskItem({ task, editingTaskId, editingTaskText, setEditingTask
       </div>
 
       {/* Action buttons */}
-      <div className="flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
+      <div className="flex items-center gap-1 shrink-0 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 transition-opacity">
         {!task.completed && editingTaskId !== task.id && (
           <button
             onClick={() => startEditTask(task)}
@@ -1020,6 +1052,9 @@ export default function App() {
     return DEFAULT_BG_IMAGE;
   });
   const [quoteOfTheDay, setQuoteOfTheDay] = useState('');
+  const [activeCelebration, setActiveCelebration] = useState(null);
+  const shownCelebrationKeyRef = useRef('');
+  const handleCloseCelebration = useCallback(() => setActiveCelebration(null), []);
   const [newTaskText, setNewTaskText] = useState('');
   const [showAddLinkModal, setShowAddLinkModal] = useState(false);
   const [newLinkData, setNewLinkData] = useState({ name: '', url: '' });
@@ -1028,11 +1063,11 @@ export default function App() {
   const handleEditLinkSubmit = (e) => {
     e.preventDefault();
     if (!editingLink.name || !editingLink.url) return;
-    let finalUrl = editingLink.url;
-    if (!finalUrl.startsWith('http://') && !finalUrl.startsWith('https://')) finalUrl = 'https://' + finalUrl;
-    
-    setLinks(links.map(l => l.id === editingLink.id ? { ...l, name: editingLink.name, url: finalUrl } : l));
-    setEditingLink(null); 
+    const finalUrl = normalizeShortcutUrl(editingLink.url);
+    if (!finalUrl) return;
+
+    setLinks(links.map(l => l.id === editingLink.id ? { ...l, name: editingLink.name.trim(), url: finalUrl } : l));
+    setEditingLink(null);
   };
 
   // Fetch live weather for the user's saved city on load
@@ -1565,25 +1600,63 @@ export default function App() {
     // ⚠️ CRITICAL FIX: Removed `currentTime` from this array so it doesn't spam Firebase!
   }, [currentLocation.timezoneOffset, customBg]);
 
-  // Runs once on mount — quote only needs to be fetched once per session
+  // Resolve today's homepage quote (Today override -> active dated/yearly quote -> rotating library -> fallback)
   useEffect(() => {
+    if (currentView !== 'dashboard') return;
+    let isCancelled = false;
+
     const getCloudQuote = async () => {
-      const dayIndex = Math.floor(Date.now() / 86400000);
       try {
         const docRef = doc(db, "globalConfig", "settings");
         const docSnap = await getDoc(docRef);
-        if (docSnap.exists() && docSnap.data().quotes && docSnap.data().quotes.length > 0) {
-          const cloudQuotes = docSnap.data().quotes;
-          setQuoteOfTheDay(cloudQuotes[dayIndex % cloudQuotes.length]);
-        } else {
-          setQuoteOfTheDay(MOTIVATIONAL_QUOTES[dayIndex % MOTIVATIONAL_QUOTES.length]);
+        const settings = docSnap.exists() ? docSnap.data() : {};
+        const { text } = resolveActiveHomepageQuote(settings, todayDateStr, MOTIVATIONAL_QUOTES);
+        if (!isCancelled) {
+          setQuoteOfTheDay(text);
+          const specialDay = resolveActiveSpecialDay(settings.specialDays, todayDateStr);
+          if (specialDay) {
+            if (specialDay.frequency === 'always') {
+              const mountKey = `always_${specialDay.id}_${todayDateStr}`;
+              if (shownCelebrationKeyRef.current !== mountKey) {
+                shownCelebrationKeyRef.current = mountKey;
+                setActiveCelebration(specialDay);
+              }
+            } else {
+              const seenKey = getSpecialDaySeenKey(specialDay, todayDateStr);
+              if (seenKey && shownCelebrationKeyRef.current !== seenKey) {
+                let alreadySeen = false;
+                try {
+                  alreadySeen = Boolean(localStorage.getItem(seenKey));
+                } catch {
+                  alreadySeen = false;
+                }
+                if (!alreadySeen) {
+                  shownCelebrationKeyRef.current = seenKey;
+                  try {
+                    localStorage.setItem(seenKey, '1');
+                  } catch {
+                    // Ignore storage errors; still play this session once
+                  }
+                  setActiveCelebration(specialDay);
+                }
+              }
+            }
+          }
         }
       } catch {
-        setQuoteOfTheDay(MOTIVATIONAL_QUOTES[dayIndex % MOTIVATIONAL_QUOTES.length]);
+        const { text } = resolveActiveHomepageQuote({}, todayDateStr, MOTIVATIONAL_QUOTES);
+        if (!isCancelled) {
+          setQuoteOfTheDay(text);
+        }
       }
     };
+
     getCloudQuote();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [currentView, todayDateStr]);
 
   useEffect(() => {
     const handleClickOutside = (event) => {
@@ -1647,7 +1720,7 @@ export default function App() {
     } catch (err) {
       pendingLoginProfileRef.current = null;
       console.error(err);
-      setAuthError(`${errorLabel}: ${err.message}`);
+      setAuthError(formatFirebaseAuthError(err, `${errorLabel}. Please try again.`));
       setAuthLoading(false);
     }
   };
@@ -1711,7 +1784,7 @@ export default function App() {
       if (err.code === 'auth/credential-already-in-use') {
         setLinkError("This email is already registered. Would you like to sign in to your existing account instead?");
       } else {
-        setLinkError(err.message.replace("Firebase: ", ""));
+        setLinkError(formatFirebaseAuthError(err, 'Could not register your email. Please try again.'));
       }
     } finally {
       setIsLinking(false);
@@ -1729,7 +1802,10 @@ export default function App() {
       if (window.location.protocol === 'chrome-extension:' && window.chrome && chrome.identity) {
         const clientId = import.meta.env.VITE_GOOGLE_CLIENT_ID;
         if (!clientId) {
-          throw new Error("VITE_GOOGLE_CLIENT_ID is not configured in your .env file. Please add it to link Google account.");
+          console.error("VITE_GOOGLE_CLIENT_ID is not configured in .env.");
+          setLinkError('Google account linking is unavailable right now.');
+          setIsLinking(false);
+          return;
         }
 
         const extensionId = window.location.host;
@@ -1746,7 +1822,7 @@ export default function App() {
             if (chrome.runtime.lastError || !redirectUrl) {
               const err = chrome.runtime.lastError ? chrome.runtime.lastError.message : "User cancelled or redirect failed.";
               console.error("Chrome launchWebAuthFlow failed:", err);
-              setLinkError(`Linking Google failed: ${err}`);
+              setLinkError('Google linking was cancelled. Please try again.');
               setIsLinking(false);
               return;
             }
@@ -1756,7 +1832,9 @@ export default function App() {
               const params = new URLSearchParams(url.hash.substring(1));
               const accessToken = params.get('access_token');
               if (!accessToken) {
-                throw new Error("No access token found in redirect URL.");
+                console.error("No access token found in Google redirect URL.");
+                setLinkError('Could not link your Google account. Please try again.');
+                return;
               }
 
               const credential = GoogleAuthProvider.credential(null, accessToken);
@@ -1770,7 +1848,7 @@ export default function App() {
               if (err.code === 'auth/credential-already-in-use') {
                 setLinkError("This Google account is already registered. Would you like to sign in to your existing account instead?");
               } else {
-                setLinkError(`Linking Google failed: ${err.message || err}`);
+                setLinkError(formatFirebaseAuthError(err, 'Could not link your Google account. Please try again.'));
               }
             } finally {
               setIsLinking(false);
@@ -1793,8 +1871,7 @@ export default function App() {
       if (err.code === 'auth/credential-already-in-use') {
         setLinkError("This Google account is already registered. Would you like to sign in to your existing account instead?");
       } else {
-        let errorMsg = err.message ? err.message.replace("Firebase: ", "") : "Linking Google failed.";
-        setLinkError(errorMsg);
+        setLinkError(formatFirebaseAuthError(err, 'Could not link your Google account. Please try again.'));
       }
       setIsLinking(false);
     }
@@ -1810,7 +1887,7 @@ export default function App() {
       setLinkSuccess("Verification email sent! Check your inbox.");
     } catch (err) {
       console.error(err);
-      setLinkError(err.message.replace("Firebase: ", ""));
+      setLinkError(formatFirebaseAuthError(err, 'Could not send the verification email. Please try again in a moment.'));
     } finally {
       setIsResending(false);
     }
@@ -1825,7 +1902,9 @@ export default function App() {
       if (window.location.protocol === 'chrome-extension:' && window.chrome && chrome.identity) {
         const clientId = import.meta.env.VITE_GOOGLE_CLIENT_ID;
         if (!clientId) {
-          throw new Error("VITE_GOOGLE_CLIENT_ID is not configured in your .env file. Please add it to enable Google Sign-In in the Chrome Extension.");
+          console.error("VITE_GOOGLE_CLIENT_ID is not configured in .env.");
+          setAuthError('Google sign-in is unavailable right now.');
+          return;
         }
 
         const extensionId = window.location.host;
@@ -1842,7 +1921,7 @@ export default function App() {
             if (chrome.runtime.lastError || !redirectUrl) {
               const err = chrome.runtime.lastError ? chrome.runtime.lastError.message : "User cancelled or redirect failed.";
               console.error("Chrome launchWebAuthFlow failed:", err);
-              setAuthError(`Google sign in failed: ${err}`);
+              setAuthError('Sign-in was cancelled. You can try again anytime.');
               return;
             }
 
@@ -1851,14 +1930,16 @@ export default function App() {
               const params = new URLSearchParams(url.hash.substring(1));
               const accessToken = params.get('access_token');
               if (!accessToken) {
-                throw new Error("No access token found in redirect URL.");
+                console.error("No access token found in Google redirect URL.");
+                setAuthError('Could not sign in with Google. Please try again.');
+                return;
               }
 
               const credential = GoogleAuthProvider.credential(null, accessToken);
               await signInWithCredential(auth, credential);
             } catch (err) {
               console.error("Google sign in failed:", err);
-              setAuthError(`Google sign in failed: ${err.message || err}`);
+              setAuthError(formatFirebaseAuthError(err, 'Could not sign in with Google. Please try again.'));
             }
           }
         );
@@ -1868,16 +1949,7 @@ export default function App() {
       }
     } catch (err) {
       console.error("Google sign in failed:", err);
-      let errorMsg = "Could not sign in with Google";
-      if (err && err.code) {
-        errorMsg += ` (${err.code})`;
-      }
-      if (err && err.message) {
-        errorMsg += `: ${err.message}`;
-      } else {
-        errorMsg += ".";
-      }
-      setAuthError(errorMsg);
+      setAuthError(formatFirebaseAuthError(err, 'Could not sign in with Google. Please try again.'));
     }
   };
 
@@ -1977,7 +2049,7 @@ export default function App() {
       setAuthStep('forgot-otp');
       setAuthSuccess(`6-digit OTP sent to ${email}`);
     } catch (err) {
-      setAuthError(err.message || 'Could not send verification code.');
+      setAuthError(formatFirebaseAuthError(err, 'Could not send verification code. Please try again.'));
     } finally {
       setIsSendingOtp(false);
     }
@@ -2009,7 +2081,7 @@ export default function App() {
       setPasswordError('');
       setAuthStep('reset-choice');
     } catch (err) {
-      setAuthError(err.message || 'Invalid or expired OTP code.');
+      setAuthError(formatFirebaseAuthError(err, 'Invalid or expired verification code. Please try again.'));
     } finally {
       setIsVerifyingOtp(false);
     }
@@ -2074,7 +2146,7 @@ export default function App() {
       window.localStorage.setItem('emailForSignIn', email);
       setAuthSuccess('✨ Magic link sent! Check your email inbox.');
     } catch (err) {
-      setAuthError(err.message?.replace('Firebase: ', '') || 'Failed to send Magic Link.');
+      setAuthError(formatFirebaseAuthError(err, 'Could not send the sign-in link. Please try again.'));
     } finally {
       setIsSendingMagicLink(false);
     }
@@ -2198,11 +2270,21 @@ export default function App() {
   };
 
   const saveEditTask = (id) => {
-    if (!editingTaskText.trim()) return;
+    const trimmed = editingTaskText.trim();
+    if (!trimmed) {
+      setEditingTaskId(null);
+      setEditingTaskText('');
+      return;
+    }
     setTasksByDate(prev => {
       const dayTasks = prev[selectedDate] || [];
-      return { ...prev, [selectedDate]: dayTasks.map(t => t.id === id ? { ...t, text: editingTaskText.trim() } : t) };
+      return { ...prev, [selectedDate]: dayTasks.map(t => t.id === id ? { ...t, text: trimmed } : t) };
     });
+    setEditingTaskId(null);
+    setEditingTaskText('');
+  };
+
+  const cancelEditTask = () => {
     setEditingTaskId(null);
     setEditingTaskText('');
   };
@@ -2303,11 +2385,11 @@ export default function App() {
 
   const handleAddLink = (e) => {
     e.preventDefault();
-    if (!newLinkData.name || !newLinkData.url) return;
+    if (!newLinkData.name.trim() || !newLinkData.url.trim()) return;
     if (links.length >= MAX_LINKS) return;
-    let finalUrl = newLinkData.url;
-    if (!finalUrl.startsWith('http://') && !finalUrl.startsWith('https://')) finalUrl = 'https://' + finalUrl;
-    setLinks([...links, { id: Date.now().toString(), name: newLinkData.name, url: finalUrl, icon: 'default' }]);
+    const finalUrl = normalizeShortcutUrl(newLinkData.url);
+    if (!finalUrl) return;
+    setLinks([...links, { id: Date.now().toString(), name: newLinkData.name.trim(), url: finalUrl, icon: 'default' }]);
     setNewLinkData({ name: '', url: '' });
     setShowAddLinkModal(false);
   };
@@ -2828,7 +2910,7 @@ export default function App() {
               }
             </button>
             {!isGuest && (
-              <button onClick={refreshWeather} disabled={isWeatherRefreshing} title="Refresh weather" className="p-2 bg-white/10 hover:bg-white/20 backdrop-blur-xl border border-white/15 rounded-xl transition shadow-lg text-white/60 hover:text-white disabled:opacity-40">
+              <button onClick={refreshWeather} disabled={isWeatherRefreshing} title="Refresh weather" className="p-2 bg-white/10 hover:bg-white/20 backdrop-blur-xl border border-white/15 rounded-xl transition shadow-lg text-white/60 hover:text-white disabled:opacity-40 cursor-pointer">
                 <RefreshCw className={`w-3.5 h-3.5 ${isWeatherRefreshing ? 'animate-spin' : ''}`} />
               </button>
             )}
@@ -2907,7 +2989,7 @@ export default function App() {
           </p>
           {/* Time */}
           <h1
-            className="font-bold leading-none tracking-[-0.02em] text-[clamp(3.8rem,13vw,8.5rem)] sm:text-[clamp(4.5rem,15vh,9.5rem)]"
+            className="font-bold tabular-nums leading-none tracking-[-0.02em] text-[clamp(3.8rem,13vw,8.5rem)] sm:text-[clamp(4.5rem,15vh,9.5rem)]"
             style={{ textShadow: '0 4px 32px rgba(0,0,0,0.6), 0 1px 6px rgba(0,0,0,0.9)' }}
           >
             {formattedTime}
@@ -2937,26 +3019,36 @@ export default function App() {
                 if (omniboxHint) setOmniboxHint('');
               }}
               placeholder="Enter URL or search Google..."
-              className="w-full pl-11 pr-[5rem] sm:pr-24 py-3 sm:py-3.5 bg-white/10 hover:bg-white/15 focus:bg-white/20 border border-white/15 hover:border-white/25 focus:border-white/35 text-white rounded-2xl outline-none backdrop-blur-xl shadow-xl transition-all text-sm placeholder:text-white/35 focus:ring-1 focus:ring-white/20"
+              className="w-full pl-11 pr-[5.5rem] sm:pr-28 py-3 sm:py-3.5 bg-white/10 hover:bg-white/15 focus:bg-white/20 border border-white/15 hover:border-white/25 focus:border-white/35 text-white rounded-2xl outline-none backdrop-blur-xl shadow-xl transition-all text-sm placeholder:text-white/35 focus:ring-1 focus:ring-white/20"
               autoComplete="off"
               spellCheck={false}
             />
-            <button
-              type="submit"
-              className="absolute right-1.5 flex items-center gap-1.5 bg-white/20 hover:bg-white/30 active:scale-95 border border-white/20 text-white rounded-xl px-3 py-2 text-xs font-semibold transition-all backdrop-blur-sm shadow tracking-wide cursor-pointer"
-            >
-              {liveOmniboxTarget?.kind === 'url' || liveOmniboxTarget?.kind === 'local-file' ? (
-                <>
-                  <ArrowRight className="w-3 h-3" />
-                  <span className="hidden sm:inline">Go</span>
-                </>
-              ) : (
-                <>
-                  <Search className="w-3 h-3" />
-                  <span className="hidden sm:inline">Search</span>
-                </>
+            <div className="absolute right-1.5 flex items-center gap-1.5">
+              {!omniboxQuery && (
+                <kbd
+                  title="Press / to focus"
+                  className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md bg-white/8 border border-white/12 text-[10px] font-mono text-white/40 group-focus-within:hidden pointer-events-none select-none"
+                >
+                  /
+                </kbd>
               )}
-            </button>
+              <button
+                type="submit"
+                className="flex items-center gap-1.5 bg-white/20 hover:bg-white/30 active:scale-95 border border-white/20 text-white rounded-xl px-3 py-2 text-xs font-semibold transition-all backdrop-blur-sm shadow tracking-wide cursor-pointer"
+              >
+                {liveOmniboxTarget?.kind === 'url' || liveOmniboxTarget?.kind === 'local-file' ? (
+                  <>
+                    <ArrowRight className="w-3 h-3" />
+                    <span className="hidden sm:inline">Go</span>
+                  </>
+                ) : (
+                  <>
+                    <Search className="w-3 h-3" />
+                    <span className="hidden sm:inline">Search</span>
+                  </>
+                )}
+              </button>
+            </div>
           </form>
 
           {omniboxHint && (
@@ -3509,6 +3601,7 @@ export default function App() {
                         setEditingTaskText={setEditingTaskText}
                         startEditTask={startEditTask}
                         saveEditTask={saveEditTask}
+                        cancelEditTask={cancelEditTask}
                         toggleTask={toggleTask}
                         deleteTask={deleteTask}
                       />
@@ -3625,11 +3718,11 @@ export default function App() {
                       🔗
                     </div>
                     <input
-                      type="url"
+                      type="text"
                       value={newLinkData.url}
                       onChange={(e) => setNewLinkData({ ...newLinkData, url: e.target.value })}
                       required
-                      placeholder="https://example.com"
+                      placeholder="https://example.com or softech-2/"
                       className="w-full bg-white/5 border border-white/8 hover:border-white/15 focus:border-blue-500/70 focus:bg-blue-500/5 rounded-xl pl-9 pr-4 py-3 text-sm text-white placeholder:text-white/20 outline-none transition-all duration-200"
                     />
                     {newLinkData.url && (
@@ -3971,6 +4064,10 @@ export default function App() {
         isToasterSnoozed={isToasterSnoozed}
         setDismissedAt={setDismissedAt}
       />
+      <CelebrationOverlay
+        item={activeCelebration}
+        onClose={handleCloseCelebration}
+      />
       {/* Vercel wake up ping */}
     </div>
   );
@@ -4078,7 +4175,7 @@ function UpdatePrompt({
   if (!active) return null;
 
   return (
-    <div className="fixed top-6 right-6 z-50 flex items-center gap-3 px-4 py-2.5 rounded-full border border-white/10 bg-[#161616]/95 backdrop-blur-xl shadow-2xl transition-all duration-300 animate-in fade-in slide-in-from-top-4">
+    <div className="fixed top-16 left-1/2 -translate-x-1/2 sm:top-4 z-[60] max-w-[calc(100vw-2rem)] flex items-center gap-3 px-4 py-2.5 rounded-full border border-white/10 bg-[#161616]/95 backdrop-blur-xl shadow-2xl transition-all duration-300 animate-in fade-in slide-in-from-top-4">
       {/* Pulse Dot */}
       <div className="relative flex h-2 w-2 shrink-0">
         <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
