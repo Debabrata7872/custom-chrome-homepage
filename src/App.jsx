@@ -19,7 +19,7 @@ import CelebrationOverlay from './components/CelebrationOverlay';
 
 // --- Constants & Utils ---
 import { ADMIN_EMAIL, MAX_LINKS } from './constants';
-import { getTodayStr, compressImage, cacheRemoteImage, fetchPublicIp, resolveOmniboxInput, normalizeShortcutUrl, resolveActiveHomepageQuote, resolveActiveSpecialDay, getSpecialDaySeenKey } from './utils';
+import { getTodayStr, compressImage, cacheRemoteImage, fetchPublicIp, resolveOmniboxInput, normalizeShortcutUrl, resolveActiveHomepageQuote, resolveActiveOccasionLayers, getSpecialDaySeenKey, getOccasionAccentStyle } from './utils';
 import DEFAULT_BG_IMAGE from './assets/default-bg.jpg';
 
 const CACHED_BG_URL_KEY = 'cachedBgUrl';
@@ -1052,6 +1052,8 @@ export default function App() {
     return DEFAULT_BG_IMAGE;
   });
   const [quoteOfTheDay, setQuoteOfTheDay] = useState('');
+  const [activeOccasion, setActiveOccasion] = useState(null);
+  const [occasionPill, setOccasionPill] = useState(null);
   const [activeCelebration, setActiveCelebration] = useState(null);
   const shownCelebrationKeyRef = useRef('');
   const handleCloseCelebration = useCallback(() => setActiveCelebration(null), []);
@@ -1534,10 +1536,11 @@ export default function App() {
       else { setGreeting('Good Night'); currentPeriod = 'night'; }
 
       // 3. Fetch image safely in background; keep cached/bundled image visible if slow or offline
-      if (customBg) return;
+      if (customBg || currentView !== 'dashboard') return;
 
       let activeArray = DYNAMIC_BACKGROUNDS[currentPeriod];
       let defaultImage = '';
+      let occasionBgUrl = '';
 
       try {
         const docRef = doc(db, "globalConfig", "settings");
@@ -1555,6 +1558,9 @@ export default function App() {
           // Get the default image for this time period
           const defaultKey = `default${currentPeriod.charAt(0).toUpperCase() + currentPeriod.slice(1)}`;
           defaultImage = data[defaultKey] || '';
+
+          const layers = resolveActiveOccasionLayers(data.specialDays, todayDateStr);
+          occasionBgUrl = layers.getBackgroundUrl(currentPeriod);
         }
       } catch {
         console.warn("Could not fetch cloud images, using defaults.");
@@ -1564,7 +1570,7 @@ export default function App() {
 
       const dayIndex = Math.floor(Date.now() / 86400000);
       const selectedImage = activeArray[dayIndex % activeArray.length];
-      const candidates = [...new Set([selectedImage, defaultImage, ...activeArray].filter(Boolean))];
+      const candidates = [...new Set([occasionBgUrl, selectedImage, defaultImage, ...activeArray].filter(Boolean))];
 
       for (const url of candidates) {
         const works = await testImage(url);
@@ -1598,7 +1604,7 @@ export default function App() {
     };
 
     // ⚠️ CRITICAL FIX: Removed `currentTime` from this array so it doesn't spam Firebase!
-  }, [currentLocation.timezoneOffset, customBg]);
+  }, [currentLocation.timezoneOffset, customBg, todayDateStr, currentView]);
 
   // Resolve today's homepage quote (Today override -> active dated/yearly quote -> rotating library -> fallback)
   useEffect(() => {
@@ -1613,7 +1619,10 @@ export default function App() {
         const { text } = resolveActiveHomepageQuote(settings, todayDateStr, MOTIVATIONAL_QUOTES);
         if (!isCancelled) {
           setQuoteOfTheDay(text);
-          const specialDay = resolveActiveSpecialDay(settings.specialDays, todayDateStr);
+          const layers = resolveActiveOccasionLayers(settings.specialDays, todayDateStr);
+          setActiveOccasion(layers);
+          setOccasionPill(layers.pill);
+          const specialDay = layers.celebration;
           if (specialDay) {
             if (specialDay.frequency === 'always') {
               const mountKey = `always_${specialDay.id}_${todayDateStr}`;
@@ -1647,6 +1656,8 @@ export default function App() {
         const { text } = resolveActiveHomepageQuote({}, todayDateStr, MOTIVATIONAL_QUOTES);
         if (!isCancelled) {
           setQuoteOfTheDay(text);
+          setActiveOccasion(null);
+          setOccasionPill(null);
         }
       }
     };
@@ -2981,24 +2992,57 @@ export default function App() {
       <main className="relative z-10 flex-1 flex flex-col items-center justify-center w-full overflow-hidden px-4 sm:px-8">
 
         {/* CLOCK + DATE */}
-        <div className="text-center animate-in fade-in zoom-in duration-700 w-full shrink-0 mb-10 sm:mb-12">
-          {/* Greeting */}
-          <p className="text-xs sm:text-sm font-medium tracking-[0.3em] uppercase text-white/50 mb-3"
-            style={{ textShadow: '0 1px 10px rgba(0,0,0,0.8)' }}>
-            {greeting}, {userName || 'there'}
-          </p>
-          {/* Time */}
-          <h1
-            className="font-bold tabular-nums leading-none tracking-[-0.02em] text-[clamp(3.8rem,13vw,8.5rem)] sm:text-[clamp(4.5rem,15vh,9.5rem)]"
-            style={{ textShadow: '0 4px 32px rgba(0,0,0,0.6), 0 1px 6px rgba(0,0,0,0.9)' }}
-          >
-            {formattedTime}
-          </h1>
-          {/* Date — pill style */}
-          <div className="inline-flex items-center gap-2 mt-4 px-4 py-1.5 rounded-full bg-white/10 backdrop-blur-md border border-white/15 shadow-lg">
-            <span className="text-xs sm:text-sm font-medium tracking-wide text-white/90">{formattedDate}</span>
-          </div>
-        </div>
+        {(() => {
+          const activeAccent = activeOccasion?.accent && activeOccasion.accent !== 'none'
+            ? getOccasionAccentStyle(activeOccasion.accent)
+            : null;
+          const pillAccent = occasionPill?.accent && occasionPill.accent !== 'none'
+            ? getOccasionAccentStyle(occasionPill.accent)
+            : activeAccent;
+          return (
+            <div className="text-center animate-in fade-in zoom-in duration-700 w-full shrink-0 mb-10 sm:mb-12">
+              {/* Greeting */}
+              <p className="text-xs sm:text-sm font-medium tracking-[0.3em] uppercase text-white/50 mb-3"
+                style={{ textShadow: '0 1px 10px rgba(0,0,0,0.8)' }}>
+                {activeOccasion?.greetingText?.trim() || greeting}, {userName || 'there'}
+              </p>
+              {/* Time */}
+              <h1
+                className="font-bold tabular-nums leading-none tracking-[-0.02em] text-[clamp(3.8rem,13vw,8.5rem)] sm:text-[clamp(4.5rem,15vh,9.5rem)]"
+                style={{ textShadow: '0 4px 32px rgba(0,0,0,0.6), 0 1px 6px rgba(0,0,0,0.9)' }}
+              >
+                {formattedTime}
+              </h1>
+              {/* Date + Optional Occasion / Countdown pill */}
+              <div className="flex flex-wrap items-center justify-center gap-2 mt-4">
+                <div
+                  className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-white/10 backdrop-blur-md border border-white/15 shadow-lg transition-colors"
+                  style={activeAccent ? {
+                    backgroundColor: activeAccent.pillBg,
+                    borderColor: activeAccent.pillBorder,
+                    color: activeAccent.pillText
+                  } : undefined}
+                >
+                  <span className="text-xs sm:text-sm font-medium tracking-wide">{formattedDate}</span>
+                </div>
+
+                {occasionPill && (
+                  <div
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/10 backdrop-blur-md border border-white/15 shadow-lg text-xs font-semibold text-white/90 transition-colors"
+                    style={pillAccent ? {
+                      backgroundColor: pillAccent.pillBg,
+                      borderColor: pillAccent.pillBorder,
+                      color: pillAccent.pillText
+                    } : undefined}
+                  >
+                    <Sparkles className="w-3 h-3 shrink-0" />
+                    <span>{occasionPill.label}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
         {/* URL BAR / GOOGLE SEARCH */}
         <div className="w-full max-w-[260px] sm:max-w-sm md:max-w-md lg:max-w-lg shrink-0 mb-10 sm:mb-12">
@@ -3019,6 +3063,14 @@ export default function App() {
                 if (omniboxHint) setOmniboxHint('');
               }}
               placeholder="Enter URL or search Google..."
+              style={
+                activeOccasion?.accent && activeOccasion.accent !== 'none'
+                  ? {
+                      borderColor: getOccasionAccentStyle(activeOccasion.accent).pillBorder,
+                      boxShadow: getOccasionAccentStyle(activeOccasion.accent).ringGlow
+                    }
+                  : undefined
+              }
               className="w-full pl-11 pr-[5.5rem] sm:pr-28 py-3 sm:py-3.5 bg-white/10 hover:bg-white/15 focus:bg-white/20 border border-white/15 hover:border-white/25 focus:border-white/35 text-white rounded-2xl outline-none backdrop-blur-xl shadow-xl transition-all text-sm placeholder:text-white/35 focus:ring-1 focus:ring-white/20"
               autoComplete="off"
               spellCheck={false}

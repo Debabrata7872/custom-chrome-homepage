@@ -62,42 +62,34 @@ function QuoteActionBar({ quoteText, isSelectedForToday, onSelectToday, onCopy, 
 const QuotesTab = ({
   globalQuotes = [],
   scheduledQuotes = [],
+  specialDays = [],
   featuredQuote = null,
   onAddPermanentQuote,
   onDeletePermanentQuote,
-  onAddScheduledQuote,
   onDeleteScheduledQuote,
   onToggleScheduledRepeat,
-  onSelectForToday
+  onSelectForToday,
+  onOpenOccasions
 }) => {
   const todayStr = getTodayStr();
-  const [quoteMode, setQuoteMode] = useState('permanent'); // 'permanent' | 'temporary'
   const [quoteText, setQuoteText] = useState('');
-  const [fromDate, setFromDate] = useState(todayStr);
-  const [toDate, setToDate] = useState(todayStr);
-  const [repeatYearly, setRepeatYearly] = useState(false);
-  const [formError, setFormError] = useState('');
   const [copiedText, setCopiedText] = useState('');
 
   const activeToday = useMemo(
     () =>
       resolveActiveHomepageQuote(
-        { quotes: globalQuotes, scheduledQuotes, featuredQuote },
+        { quotes: globalQuotes, scheduledQuotes, specialDays, featuredQuote },
         todayStr
       ),
-    [globalQuotes, scheduledQuotes, featuredQuote, todayStr]
+    [globalQuotes, scheduledQuotes, specialDays, featuredQuote, todayStr]
   );
 
   const isFeaturedActive = Boolean(featuredQuote?.date === todayStr && featuredQuote?.text?.trim());
 
   const avgLength = useMemo(() => {
-    const allTexts = [
-      ...globalQuotes,
-      ...scheduledQuotes.map((q) => q.text).filter(Boolean)
-    ];
-    if (!allTexts.length) return 0;
-    return Math.round(allTexts.reduce((sum, text) => sum + text.length, 0) / allTexts.length);
-  }, [globalQuotes, scheduledQuotes]);
+    if (!globalQuotes.length) return 0;
+    return Math.round(globalQuotes.reduce((sum, text) => sum + text.length, 0) / globalQuotes.length);
+  }, [globalQuotes]);
 
   const handleCopy = (text) => {
     navigator.clipboard?.writeText(text);
@@ -107,44 +99,11 @@ const QuotesTab = ({
     }, 1500);
   };
 
-  const handleFromDateChange = (nextFrom) => {
-    setFromDate(nextFrom);
-    setFormError('');
-    if (nextFrom && toDate && toDate < nextFrom) {
-      setToDate(nextFrom);
-    }
-  };
-
   const handleSubmitQuote = async () => {
     const trimmed = quoteText.trim();
     if (!trimmed) return;
-    setFormError('');
-
-    if (quoteMode === 'permanent') {
-      await onAddPermanentQuote(trimmed);
-      setQuoteText('');
-      return;
-    }
-
-    if (!fromDate || !toDate) {
-      setFormError('Please choose both From and To dates.');
-      return;
-    }
-    if (toDate < fromDate) {
-      setFormError('To Date must be on or after From Date.');
-      return;
-    }
-
-    await onAddScheduledQuote({
-      text: trimmed,
-      fromDate,
-      toDate,
-      repeatYearly
-    });
+    await onAddPermanentQuote(trimmed);
     setQuoteText('');
-    setFromDate(todayStr);
-    setToDate(todayStr);
-    setRepeatYearly(false);
   };
 
   return (
@@ -156,15 +115,8 @@ const QuotesTab = ({
             <Sparkles className="w-5 h-5 sm:w-6 sm:h-6 text-purple-400" />
           </div>
           <div>
-            <p className="text-xl sm:text-2xl font-bold text-white leading-none">
-              {globalQuotes.length}
-              {scheduledQuotes.length > 0 && (
-                <span className="text-xs font-medium text-cyan-300 ml-1.5">
-                  +{scheduledQuotes.length} dated
-                </span>
-              )}
-            </p>
-            <p className="text-[10px] sm:text-xs text-purple-300 mt-1">Total Quotes</p>
+            <p className="text-xl sm:text-2xl font-bold text-white leading-none">{globalQuotes.length}</p>
+            <p className="text-[10px] sm:text-xs text-purple-300 mt-1">Permanent Quotes</p>
           </div>
         </div>
 
@@ -189,15 +141,17 @@ const QuotesTab = ({
             <p className="text-[10px] sm:text-xs text-amber-300 mt-1">
               {activeToday.source === 'featured'
                 ? "Today's Manual Pick"
-                : activeToday.source === 'scheduled'
-                  ? "Today's Dated Quote"
-                  : "Today's Words"}
+                : activeToday.source === 'occasion'
+                  ? "Occasion Quote Active"
+                  : activeToday.source === 'scheduled'
+                    ? "Legacy Dated Quote"
+                    : "Today's Words"}
             </p>
           </div>
         </div>
       </div>
 
-      {/* Add New Quote Card */}
+      {/* Add Permanent Quote Card */}
       <div className="bg-gradient-to-br from-[#1a1a1a]/90 to-[#0f0f0f]/90 border border-white/10 rounded-2xl sm:rounded-3xl p-4 sm:p-6 shadow-xl space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 sm:gap-3">
@@ -205,140 +159,62 @@ const QuotesTab = ({
               <Plus className="w-4 h-4 sm:w-5 sm:h-5 text-white" />
             </div>
             <div>
-              <h3 className="text-base sm:text-lg font-semibold text-white">Add New Quote</h3>
+              <h3 className="text-base sm:text-lg font-semibold text-white">Add Permanent Quote</h3>
               <p className="text-[10px] sm:text-xs text-white/40">
-                {quoteMode === 'temporary'
-                  ? 'Show during a specific date range (e.g., Christmas or New Year)'
-                  : 'Adds to the daily rotating pool'}
+                Adds to the daily rotating pool. For date-based quotes, use Special Occasions.
               </p>
             </div>
           </div>
 
-          <div className="flex items-center bg-black/40 border border-white/10 rounded-xl p-1">
+          {onOpenOccasions && (
             <button
               type="button"
-              onClick={() => {
-                setQuoteMode('permanent');
-                setFormError('');
-              }}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer border-none ${
-                quoteMode === 'permanent'
-                  ? 'bg-purple-600 text-white shadow'
-                  : 'bg-transparent text-white/50 hover:text-white'
-              }`}
+              onClick={onOpenOccasions}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/30 text-amber-200 text-xs font-semibold transition cursor-pointer"
             >
-              Permanent
+              <Sparkles className="w-3.5 h-3.5" />
+              Special Occasions
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setQuoteMode('temporary');
-                setFormError('');
-              }}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer border-none ${
-                quoteMode === 'temporary'
-                  ? 'bg-cyan-600 text-white shadow'
-                  : 'bg-transparent text-white/50 hover:text-white'
-              }`}
-            >
-              <Calendar className="w-3.5 h-3.5" />
-              Temporary Date
-            </button>
-          </div>
+          )}
         </div>
 
-        <div className="space-y-3">
-          <div className="relative">
+        <div className="flex flex-col sm:flex-row gap-3">
+          <div className="relative flex-1">
             <Quote className="absolute left-3 sm:left-4 top-1/2 -translate-y-1/2 w-4 h-4 sm:w-5 sm:h-5 text-white/20" />
             <input
               type="text"
               value={quoteText}
               onChange={(e) => setQuoteText(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && handleSubmitQuote()}
-              placeholder={
-                quoteMode === 'temporary'
-                  ? 'e.g. Merry Christmas! Wishing you joy and bright moments.'
-                  : 'Type a motivational quote...'
-              }
+              placeholder="Type a motivational quote..."
               className="w-full bg-white/5 border border-white/10 rounded-xl pl-10 sm:pl-12 pr-3 sm:pr-4 py-3 sm:py-3.5 outline-none focus:border-purple-500 focus:ring-2 focus:ring-purple-500/20 transition text-xs sm:text-sm text-white placeholder:text-white/30"
             />
           </div>
-
-          {quoteMode === 'temporary' && (
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-white/[0.03] border border-white/8 rounded-2xl p-3 sm:p-4">
-              <div>
-                <label className="block text-[10px] font-semibold text-white/45 uppercase tracking-wider mb-1.5">
-                  From Date
-                </label>
-                <input
-                  type="date"
-                  value={fromDate}
-                  onChange={(e) => handleFromDateChange(e.target.value)}
-                  className="w-full bg-black/40 border border-white/12 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-cyan-400/60 [&::-webkit-calendar-picker-indicator]:invert cursor-pointer"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-semibold text-white/45 uppercase tracking-wider mb-1.5">
-                  To Date
-                </label>
-                <input
-                  type="date"
-                  value={toDate}
-                  min={fromDate || undefined}
-                  onChange={(e) => {
-                    setToDate(e.target.value);
-                    setFormError('');
-                  }}
-                  className="w-full bg-black/40 border border-white/12 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-cyan-400/60 [&::-webkit-calendar-picker-indicator]:invert cursor-pointer"
-                />
-              </div>
-
-              <div className="flex flex-col justify-end">
-                <label className="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-black/30 border border-white/10 hover:border-white/20 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={repeatYearly}
-                    onChange={(e) => setRepeatYearly(e.target.checked)}
-                    className="w-4 h-4 accent-cyan-500 rounded cursor-pointer"
-                  />
-                  <span className="flex items-center gap-1.5 text-xs font-medium text-white/85">
-                    <Repeat className="w-3.5 h-3.5 text-cyan-400" />
-                    Repeat every year
-                  </span>
-                </label>
-              </div>
-            </div>
-          )}
-
-          {formError && (
-            <p className="text-red-400 text-xs px-1">{formError}</p>
-          )}
 
           <button
             type="button"
             onClick={handleSubmitQuote}
             disabled={!quoteText.trim()}
-            className="w-full bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-500 hover:to-purple-500 disabled:from-gray-600 disabled:to-gray-600 disabled:cursor-not-allowed py-3 sm:py-3.5 px-6 rounded-xl font-semibold transition cursor-pointer text-white text-xs sm:text-sm shadow-lg hover:shadow-purple-500/20 flex items-center justify-center gap-2"
+            className="sm:w-auto w-full bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-500 hover:to-purple-500 disabled:from-gray-600 disabled:to-gray-600 disabled:cursor-not-allowed py-3 sm:py-3.5 px-6 rounded-xl font-semibold transition cursor-pointer text-white text-xs sm:text-sm shadow-lg hover:shadow-purple-500/20 flex items-center justify-center gap-2 shrink-0"
           >
             <Plus className="w-4 h-4" />
-            {quoteMode === 'temporary' ? 'Schedule Temporary Quote' : 'Add Quote'}
+            Add Quote
           </button>
         </div>
       </div>
 
-      {/* Scheduled / Temporary Quotes Section */}
+      {/* Legacy Dated Quotes (only displayed if old records already exist in Firestore) */}
       {scheduledQuotes.length > 0 && (
         <div className="space-y-3">
           <div className="flex items-center justify-between flex-wrap gap-2">
             <div className="flex items-center gap-2 sm:gap-3">
-              <h3 className="text-base sm:text-lg font-semibold text-white">Temporary / Date Quotes</h3>
+              <h3 className="text-base sm:text-lg font-semibold text-white">Legacy Dated Quotes</h3>
               <span className="text-[10px] sm:text-xs font-bold bg-cyan-500/20 text-cyan-300 px-2 sm:px-3 py-1 rounded-full border border-cyan-500/30">
                 {scheduledQuotes.length}
               </span>
             </div>
             <span className="text-[10px] sm:text-xs text-white/40">
-              Overrides normal daily rotation during selected dates
+              Kept safely — add new date-based quotes inside Special Occasions
             </span>
           </div>
 
@@ -363,17 +239,8 @@ const QuotesTab = ({
                       : 'border-white/10'
                   }`}
                 >
-                  {isActiveShowing && (
-                    <div className="absolute -top-2 -right-2 bg-gradient-to-r from-cyan-500 to-blue-600 text-white text-[9px] sm:text-[10px] font-bold px-2.5 py-1 rounded-full shadow-lg flex items-center gap-1">
-                      <Sparkles className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
-                      {isManualToday ? 'SELECTED TODAY' : 'TODAY'}
-                    </div>
-                  )}
-
                   <div className="flex flex-wrap items-center gap-2 mb-3">
-                    <span
-                      className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${STATUS_BADGE_STYLES[status]}`}
-                    >
+                    <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${STATUS_BADGE_STYLES[status]}`}>
                       {STATUS_LABELS[status]}
                     </span>
                     <button
@@ -498,21 +365,19 @@ const QuotesTab = ({
       )}
 
       {/* Helper Text */}
-      {(globalQuotes.length > 0 || scheduledQuotes.length > 0) && (
-        <div className="bg-blue-500/10 border border-blue-500/20 rounded-2xl p-4 flex items-start gap-3">
-          <div className="w-8 h-8 rounded-lg bg-blue-500/20 flex items-center justify-center shrink-0 mt-0.5">
-            <Sparkles className="w-4 h-4 text-blue-400" />
-          </div>
-          <div>
-            <h4 className="text-sm font-semibold text-blue-300 mb-1">How quotes work</h4>
-            <p className="text-xs text-blue-200/60 leading-relaxed">
-              Quotes picked with <strong>Today</strong> show immediately until midnight. Otherwise active{' '}
-              <strong>Temporary Date</strong> quotes take priority during their date range (or yearly when{' '}
-              <strong>Repeat every year</strong> is checked), and regular permanent quotes rotate every day.
-            </p>
-          </div>
+      <div className="bg-blue-500/10 border border-blue-500/20 rounded-2xl p-4 flex items-start gap-3">
+        <div className="w-8 h-8 rounded-lg bg-blue-500/20 flex items-center justify-center shrink-0 mt-0.5">
+          <Sparkles className="w-4 h-4 text-blue-400" />
         </div>
-      )}
+        <div>
+          <h4 className="text-sm font-semibold text-blue-300 mb-1">Quote Priority</h4>
+          <p className="text-xs text-blue-200/60 leading-relaxed">
+            <strong>Today</strong> manual pick → active <strong>Special Occasion</strong> quote → permanent daily
+            rotation. To tie a quote together with an effect, background, or greeting, add it inside{' '}
+            <strong>Special Occasions</strong>.
+          </p>
+        </div>
+      </div>
     </div>
   );
 };

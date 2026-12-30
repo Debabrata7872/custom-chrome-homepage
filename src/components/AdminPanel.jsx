@@ -7,7 +7,7 @@ import { getTodayStr, hasValidGeoCoords, normalizeGeoEntry, resolveIpLocation } 
 import LiveLoginMap from './LiveLoginMap';
 import QuotesTab from './QuotesTab';
 import SpecialDaysTab from './SpecialDaysTab';
-import CelebrationOverlay from './CelebrationOverlay';
+import OccasionPreviewModal from './OccasionPreviewModal';
 
 const MOTIVATIONAL_QUOTES = [
   "The only way to do great work is to love what you do.",
@@ -917,19 +917,6 @@ const AdminPanel = ({ onBack }) => {
     await clearFeaturedIfMatching(deletedText);
   };
 
-  const handleAddScheduledQuote = async ({ text, fromDate, toDate, repeatYearly }) => {
-    const entry = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      text: text.trim(),
-      fromDate,
-      toDate,
-      repeatYearly: Boolean(repeatYearly)
-    };
-    const updatedScheduled = [...scheduledQuotes, entry];
-    await setDoc(doc(db, "globalConfig", "settings"), { scheduledQuotes: updatedScheduled }, { merge: true });
-    setScheduledQuotes(updatedScheduled);
-  };
-
   const handleDeleteScheduledQuote = async (id) => {
     const removed = scheduledQuotes.find((q) => q.id === id);
     const updatedScheduled = scheduledQuotes.filter((q) => q.id !== id);
@@ -958,20 +945,63 @@ const AdminPanel = ({ onBack }) => {
     setFeaturedQuote(nextFeatured);
   };
 
-  const handleAddSpecialDay = async ({ title, message, fromDate, toDate, repeatYearly, effect, frequency }) => {
-    const allowedFrequency = frequency === 'daily' || frequency === 'always' ? frequency : 'once';
+  const normalizeOccasionPayload = (payload) => {
+    const allowedTypes = new Set(['full', 'quote', 'effect', 'background', 'greeting', 'theme']);
+    const entryType = allowedTypes.has(payload.entryType) ? payload.entryType : 'full';
+    const allowedFrequency = payload.frequency === 'daily' || payload.frequency === 'always'
+      ? payload.frequency
+      : 'once';
+    const rawPeriods = payload.bgPeriods || {};
+    const allowGreeting = entryType === 'full' || entryType === 'greeting';
+    const allowEffect = entryType === 'full' || entryType === 'effect';
+    const allowQuote = entryType === 'full' || entryType === 'quote';
+    const allowBg = entryType === 'full' || entryType === 'background';
+    const allowTheme = entryType === 'full' || entryType === 'theme';
+
+    return {
+      entryType,
+      title: (payload.title || '').trim(),
+      greetingText: allowGreeting ? (payload.greetingText || '').trim() : '',
+      message: allowEffect ? (payload.message || '').trim() : '',
+      quote: allowQuote ? (payload.quote || '').trim() : '',
+      fromDate: payload.fromDate,
+      toDate: payload.toDate,
+      repeatYearly: Boolean(payload.repeatYearly),
+      effect: allowEffect ? (payload.effect || 'fireworks') : 'none',
+      frequency: allowEffect ? allowedFrequency : 'once',
+      bgImage: allowBg ? (payload.bgImage || '').trim() : '',
+      bgPeriods: allowBg
+        ? {
+            morning: (rawPeriods.morning || '').trim(),
+            afternoon: (rawPeriods.afternoon || '').trim(),
+            evening: (rawPeriods.evening || '').trim(),
+            night: (rawPeriods.night || '').trim()
+          }
+        : { morning: '', afternoon: '', evening: '', night: '' },
+      accent: allowTheme ? (payload.accent || 'none') : 'none',
+      showPill: allowTheme ? Boolean(payload.showPill) : false,
+      countdownDaysBefore: allowTheme
+        ? Math.max(0, Math.min(30, Number(payload.countdownDaysBefore) || 0))
+        : 0
+    };
+  };
+
+  const handleAddSpecialDay = async (payload) => {
     const entry = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      title: title.trim(),
-      message: (message || '').trim(),
-      fromDate,
-      toDate,
-      repeatYearly: Boolean(repeatYearly),
-      effect: effect || 'fireworks',
-      frequency: allowedFrequency,
+      ...normalizeOccasionPayload(payload),
       enabled: true
     };
     const updatedSpecialDays = [...specialDays, entry];
+    await setDoc(doc(db, "globalConfig", "settings"), { specialDays: updatedSpecialDays }, { merge: true });
+    setSpecialDays(updatedSpecialDays);
+  };
+
+  const handleUpdateSpecialDay = async (id, payload) => {
+    const normalized = normalizeOccasionPayload(payload);
+    const updatedSpecialDays = specialDays.map((item) =>
+      item.id === id ? { ...item, ...normalized } : item
+    );
     await setDoc(doc(db, "globalConfig", "settings"), { specialDays: updatedSpecialDays }, { merge: true });
     setSpecialDays(updatedSpecialDays);
   };
@@ -1113,7 +1143,7 @@ const AdminPanel = ({ onBack }) => {
           <SidebarItem id="analytics" icon={Activity} label="Analytics" />
           <SidebarItem id="images" icon={ImageIcon} label="Backgrounds" />
           <SidebarItem id="quotes" icon={Edit2} label="Quotes" />
-          <SidebarItem id="special-days" icon={Sparkles} label="Special Days" />
+          <SidebarItem id="special-days" icon={Sparkles} label="Special Occasions" />
         </nav>
         <button onClick={onBack} className="hidden md:flex mt-auto items-center gap-3 px-4 py-3 text-white/50 hover:text-white hover:bg-white/5 rounded-xl transition cursor-pointer"><ArrowLeft className="w-5 h-5" /><span className="text-sm font-medium">Back to Dash</span></button>
       </aside>
@@ -1126,7 +1156,7 @@ const AdminPanel = ({ onBack }) => {
                 {activeTab === 'users' && "Users"}
                 {activeTab === 'images' && "Backgrounds"}
                 {activeTab === 'quotes' && "Quotes"}
-                {activeTab === 'special-days' && "Special Days"}
+                {activeTab === 'special-days' && "Special Occasions"}
                 {activeTab === 'analytics' && "Analytics"}
               </h2>
               {activeTab === 'users' && !loading && (
@@ -1138,8 +1168,8 @@ const AdminPanel = ({ onBack }) => {
             <p className="text-white/40 text-[10px] sm:text-xs md:text-sm mt-1">
               {activeTab === 'users' && "Manage user accounts and permissions"}
               {activeTab === 'images' && "Configure background images"}
-              {activeTab === 'quotes' && "Manage motivational quotes"}
-              {activeTab === 'special-days' && "Schedule celebration wishes and first-open effects"}
+              {activeTab === 'quotes' && "Manage permanent daily quotes and manual Today pick"}
+              {activeTab === 'special-days' && "Bundle quotes, effects, backgrounds, greetings, and themes for special dates"}
               {activeTab === 'analytics' && "View usage statistics"}
             </p>
           </div>
@@ -1485,13 +1515,14 @@ const AdminPanel = ({ onBack }) => {
             <QuotesTab
               globalQuotes={globalQuotes}
               scheduledQuotes={scheduledQuotes}
+              specialDays={specialDays}
               featuredQuote={featuredQuote}
               onAddPermanentQuote={handleAddQuote}
               onDeletePermanentQuote={handleDeleteQuote}
-              onAddScheduledQuote={handleAddScheduledQuote}
               onDeleteScheduledQuote={handleDeleteScheduledQuote}
               onToggleScheduledRepeat={handleToggleScheduledRepeat}
               onSelectForToday={handleSelectQuoteForToday}
+              onOpenOccasions={() => setActiveTab('special-days')}
             />
           )}
 
@@ -1499,6 +1530,7 @@ const AdminPanel = ({ onBack }) => {
             <SpecialDaysTab
               specialDays={specialDays}
               onAddSpecialDay={handleAddSpecialDay}
+              onUpdateSpecialDay={handleUpdateSpecialDay}
               onDeleteSpecialDay={handleDeleteSpecialDay}
               onToggleRepeat={handleToggleSpecialDayRepeat}
               onToggleEnabled={handleToggleSpecialDayEnabled}
@@ -1639,7 +1671,7 @@ const AdminPanel = ({ onBack }) => {
         </div>
       )}
 
-      <CelebrationOverlay
+      <OccasionPreviewModal
         item={previewSpecialDay}
         onClose={handleClosePreviewSpecialDay}
       />

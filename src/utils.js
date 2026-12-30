@@ -427,13 +427,18 @@ export function getScheduledQuoteStatus(item, todayStr = getTodayStr()) {
 }
 
 /**
- * Built-in celebration effects for Special Days (add new effect IDs here as needed).
+ * Built-in celebration effects for Special Occasions (add new effect IDs here as needed).
  */
 export const CELEBRATION_EFFECTS = [
   { id: 'fireworks', label: 'Fireworks', description: 'Bursting festival rockets across the sky' },
   { id: 'confetti', label: 'Confetti', description: 'Colorful celebration ribbons falling down' },
   { id: 'snowfall', label: 'Snowfall', description: 'Soft drifting winter snowflakes' },
   { id: 'sparkles', label: 'Sparkles', description: 'Warm floating golden glints' },
+  { id: 'lanterns', label: 'Sky Lanterns', description: 'Warm glowing paper lanterns drifting upward' },
+  { id: 'petals', label: 'Flower Petals', description: 'Soft blossom petals tumbling in a warm breeze' },
+  { id: 'balloons', label: 'Balloons', description: 'Glossy celebration balloons floating skyward' },
+  { id: 'hearts', label: 'Floating Hearts', description: 'Delicate glowing hearts rising gently' },
+  { id: 'shooting_stars', label: 'Shooting Stars', description: 'Graceful meteors streaking across stardust' },
   { id: 'none', label: 'Banner Only', description: 'Show the wish card without animation' }
 ];
 
@@ -441,6 +446,245 @@ const CELEBRATION_EFFECT_IDS = new Set(CELEBRATION_EFFECTS.map((effect) => effec
 
 export function normalizeCelebrationEffect(effectId) {
   return CELEBRATION_EFFECT_IDS.has(effectId) ? effectId : 'fireworks';
+}
+
+/**
+ * Accent color tint presets for Special Occasions (inline RGBA values avoid Tailwind purging).
+ */
+export const OCCASION_ACCENTS = [
+  {
+    id: 'none',
+    label: 'Default',
+    swatch: '#e5e7eb',
+    pillBg: 'rgba(255,255,255,0.10)',
+    pillBorder: 'rgba(255,255,255,0.15)',
+    pillText: 'rgba(255,255,255,0.92)',
+    ringGlow: '0 0 0 1px rgba(255,255,255,0.22)'
+  },
+  {
+    id: 'gold',
+    label: 'Gold',
+    swatch: '#fbbf24',
+    pillBg: 'rgba(245,158,11,0.18)',
+    pillBorder: 'rgba(251,191,36,0.42)',
+    pillText: '#fef3c7',
+    ringGlow: '0 0 0 1px rgba(251,191,36,0.45), 0 0 24px rgba(245,158,11,0.22)'
+  },
+  {
+    id: 'cyan',
+    label: 'Cyan',
+    swatch: '#22d3ee',
+    pillBg: 'rgba(6,182,212,0.18)',
+    pillBorder: 'rgba(34,211,238,0.42)',
+    pillText: '#cffafe',
+    ringGlow: '0 0 0 1px rgba(34,211,238,0.45), 0 0 24px rgba(6,182,212,0.22)'
+  },
+  {
+    id: 'rose',
+    label: 'Rose',
+    swatch: '#fb7185',
+    pillBg: 'rgba(244,63,94,0.18)',
+    pillBorder: 'rgba(251,113,133,0.42)',
+    pillText: '#ffe4e6',
+    ringGlow: '0 0 0 1px rgba(251,113,133,0.45), 0 0 24px rgba(244,63,94,0.22)'
+  },
+  {
+    id: 'emerald',
+    label: 'Emerald',
+    swatch: '#34d399',
+    pillBg: 'rgba(16,185,129,0.18)',
+    pillBorder: 'rgba(52,211,153,0.42)',
+    pillText: '#d1fae5',
+    ringGlow: '0 0 0 1px rgba(52,211,153,0.45), 0 0 24px rgba(16,185,129,0.22)'
+  },
+  {
+    id: 'purple',
+    label: 'Purple',
+    swatch: '#c084fc',
+    pillBg: 'rgba(168,85,247,0.18)',
+    pillBorder: 'rgba(192,132,252,0.42)',
+    pillText: '#f3e8ff',
+    ringGlow: '0 0 0 1px rgba(192,132,252,0.45), 0 0 24px rgba(168,85,247,0.22)'
+  }
+];
+
+export function getOccasionAccentStyle(accentId) {
+  return OCCASION_ACCENTS.find((item) => item.id === accentId) || OCCASION_ACCENTS[0];
+}
+
+export function resolveOccasionBackground(occasion, period = 'morning') {
+  if (!occasion) return '';
+  const periodUrl = typeof occasion?.bgPeriods?.[period] === 'string'
+    ? occasion.bgPeriods[period].trim()
+    : '';
+  if (periodUrl) return periodUrl;
+  return typeof occasion?.bgImage === 'string' ? occasion.bgImage.trim() : '';
+}
+
+function getNextOccasionStartDate(item, todayStr) {
+  if (!item || !ISO_DATE_REGEX.test(item.fromDate) || !ISO_DATE_REGEX.test(todayStr)) return '';
+  if (!item.repeatYearly) {
+    return todayStr < item.fromDate ? item.fromDate : '';
+  }
+
+  const todayYear = Number(todayStr.slice(0, 4));
+  const fromMD = item.fromDate.slice(5);
+  const candidateThisYear = `${todayYear}-${fromMD}`;
+  if (candidateThisYear > todayStr) return candidateThisYear;
+  return `${todayYear + 1}-${fromMD}`;
+}
+
+/**
+ * Supported entry types inside the Special Occasions tab.
+ * Single-purpose types let admins schedule one change cleanly without filling out a full bundle.
+ */
+export const OCCASION_TYPES = [
+  { id: 'full', label: 'Full Occasion', shortLabel: 'Full Occasion', description: 'Quote, effect, background, greeting & theme together' },
+  { id: 'quote', label: 'Quote Only', shortLabel: 'Quote', description: 'Just a date-based quote override' },
+  { id: 'effect', label: 'Effect & Wish', shortLabel: 'Effect', description: 'Just a celebration effect & wish banner' },
+  { id: 'background', label: 'Background Only', shortLabel: 'Background', description: 'Just a date-based background image' },
+  { id: 'greeting', label: 'Greeting Only', shortLabel: 'Greeting', description: 'Just a clock greeting text override' },
+  { id: 'theme', label: 'Theme / Pill', shortLabel: 'Theme / Pill', description: 'Just an accent tint and/or countdown pill' }
+];
+
+const OCCASION_TYPE_IDS = new Set(OCCASION_TYPES.map((t) => t.id));
+
+export function inferOccasionType(item) {
+  if (item?.entryType && OCCASION_TYPE_IDS.has(item.entryType)) {
+    return item.entryType;
+  }
+  const hasQuote = Boolean(typeof item?.quote === 'string' && item.quote.trim());
+  const hasBg = Boolean(
+    (typeof item?.bgImage === 'string' && item.bgImage.trim()) ||
+    (item?.bgPeriods && Object.values(item.bgPeriods).some((v) => typeof v === 'string' && v.trim()))
+  );
+  const hasGreeting = Boolean(typeof item?.greetingText === 'string' && item.greetingText.trim());
+  const hasTheme = Boolean((item?.accent && item.accent !== 'none') || item?.showPill);
+  const count = [hasQuote, hasBg, hasGreeting, hasTheme].filter(Boolean).length;
+
+  if (count >= 2) return 'full';
+  if (hasQuote) return 'quote';
+  if (hasBg) return 'background';
+  if (hasGreeting) return 'greeting';
+  if (hasTheme) return 'theme';
+  return 'effect';
+}
+
+export function getOccasionTypeMeta(typeId) {
+  return OCCASION_TYPES.find((t) => t.id === typeId) || OCCASION_TYPES[0];
+}
+
+function getActiveSpecialItemsSorted(specialDays, todayStr = getTodayStr()) {
+  if (!Array.isArray(specialDays) || specialDays.length === 0) return [];
+
+  const activeItems = specialDays.filter(
+    (item) => item?.enabled !== false && isSpecialDayActiveOnDate(item, todayStr)
+  );
+  // Prefer the most specific (shortest) matching window when multiple entries overlap
+  activeItems.sort((a, b) => {
+    const spanA = Math.max(0, getUtcDayIndex(a.toDate) - getUtcDayIndex(a.fromDate));
+    const spanB = Math.max(0, getUtcDayIndex(b.toDate) - getUtcDayIndex(b.fromDate));
+    return spanA - spanB;
+  });
+  return activeItems;
+}
+
+export function resolveOccasionPill(specialDays, todayStr = getTodayStr()) {
+  if (!Array.isArray(specialDays) || specialDays.length === 0) return null;
+
+  const activeWithPill = getActiveSpecialItemsSorted(specialDays, todayStr).filter((item) => {
+    const type = inferOccasionType(item);
+    return item.showPill && (type === 'full' || type === 'theme');
+  });
+  if (activeWithPill.length > 0) {
+    const active = activeWithPill[0];
+    return {
+      type: 'active',
+      label: active.title,
+      accent: active.accent || 'none',
+      occasion: active
+    };
+  }
+
+  let bestCountdown = null;
+  const todayIdx = getUtcDayIndex(todayStr);
+
+  for (const item of specialDays) {
+    if (!item || item.enabled === false || !item.showPill) continue;
+    const type = inferOccasionType(item);
+    if (type !== 'full' && type !== 'theme') continue;
+    if (typeof item.title !== 'string' || !item.title.trim()) continue;
+    if (isSpecialDayActiveOnDate(item, todayStr)) continue;
+
+    const maxDays = Number.isFinite(Number(item.countdownDaysBefore))
+      ? Math.max(0, Math.min(30, Number(item.countdownDaysBefore)))
+      : 0;
+    if (maxDays <= 0) continue;
+
+    const nextStart = getNextOccasionStartDate(item, todayStr);
+    if (!nextStart) continue;
+
+    const daysUntil = getUtcDayIndex(nextStart) - todayIdx;
+    if (daysUntil >= 1 && daysUntil <= maxDays) {
+      if (!bestCountdown || daysUntil < bestCountdown.daysUntil) {
+        bestCountdown = {
+          type: 'countdown',
+          daysUntil,
+          label: daysUntil === 1 ? `Tomorrow: ${item.title}` : `${daysUntil} days until ${item.title}`,
+          accent: item.accent || 'none',
+          occasion: item
+        };
+      }
+    }
+  }
+
+  return bestCountdown;
+}
+
+/**
+ * Resolves each Special Occasion feature independently so single-purpose entries
+ * (e.g. a Background Only + a Quote Only + an Effect Only) combine cleanly on the same day.
+ */
+export function resolveActiveOccasionLayers(specialDays, todayStr = getTodayStr()) {
+  const active = getActiveSpecialItemsSorted(specialDays, todayStr);
+
+  const quoteItem = active.find((item) => {
+    const type = inferOccasionType(item);
+    return (type === 'full' || type === 'quote') && typeof item.quote === 'string' && item.quote.trim();
+  }) || null;
+
+  const greetingItem = active.find((item) => {
+    const type = inferOccasionType(item);
+    return (type === 'full' || type === 'greeting') && typeof item.greetingText === 'string' && item.greetingText.trim();
+  }) || null;
+
+  const accentItem = active.find((item) => {
+    const type = inferOccasionType(item);
+    return (type === 'full' || type === 'theme') && item.accent && item.accent !== 'none';
+  }) || null;
+
+  const celebration = active.find((item) => {
+    const type = inferOccasionType(item);
+    return type === 'full' || type === 'effect';
+  }) || null;
+
+  return {
+    quote: quoteItem ? quoteItem.quote.trim() : '',
+    quoteItem,
+    greetingText: greetingItem ? greetingItem.greetingText.trim() : '',
+    greetingItem,
+    accent: accentItem ? accentItem.accent : 'none',
+    accentItem,
+    celebration,
+    getBackgroundUrl: (period = 'morning') => {
+      const bgItem = active.find((item) => {
+        const type = inferOccasionType(item);
+        return (type === 'full' || type === 'background') && Boolean(resolveOccasionBackground(item, period));
+      });
+      return bgItem ? resolveOccasionBackground(bgItem, period) : '';
+    },
+    pill: resolveOccasionPill(specialDays, todayStr)
+  };
 }
 
 export function isSpecialDayActiveOnDate(item, dateStr = getTodayStr()) {
@@ -472,21 +716,8 @@ export function getSpecialDaySeenKey(item, todayStr = getTodayStr()) {
 }
 
 export function resolveActiveSpecialDay(specialDays, todayStr = getTodayStr()) {
-  if (!Array.isArray(specialDays) || specialDays.length === 0) return null;
-
-  const activeItems = specialDays.filter(
-    (item) => item?.enabled !== false && isSpecialDayActiveOnDate(item, todayStr)
-  );
-  if (activeItems.length === 0) return null;
-
-  // Prefer the most specific (shortest) matching window when multiple special days overlap
-  activeItems.sort((a, b) => {
-    const spanA = Math.max(0, getUtcDayIndex(a.toDate) - getUtcDayIndex(a.fromDate));
-    const spanB = Math.max(0, getUtcDayIndex(b.toDate) - getUtcDayIndex(b.fromDate));
-    return spanA - spanB;
-  });
-
-  return activeItems[0];
+  const activeItems = getActiveSpecialItemsSorted(specialDays, todayStr);
+  return activeItems.length > 0 ? activeItems[0] : null;
 }
 
 /**
@@ -505,7 +736,8 @@ export function formatQuoteDateLabel(dateStr) {
 
 /**
  * Resolves today's homepage quote with priority:
- * 1) Manual "Select for Today" override, 2) Active scheduled/temporary quotes, 3) Rotating quotes.
+ * 1) Manual "Select for Today" override, 2) Active Special Occasion quote,
+ * 3) Legacy scheduled quotes, 4) Rotating permanent quotes, 5) Fallback quotes.
  */
 export function resolveActiveHomepageQuote(settings, todayStr = getTodayStr(), fallbackQuotes = []) {
   const featured = settings?.featuredQuote;
@@ -515,6 +747,16 @@ export function resolveActiveHomepageQuote(settings, todayStr = getTodayStr(), f
       source: 'featured',
       quoteIndex: -1,
       scheduledId: null
+    };
+  }
+
+  const layers = resolveActiveOccasionLayers(settings?.specialDays, todayStr);
+  if (layers.quote) {
+    return {
+      text: layers.quote,
+      source: 'occasion',
+      quoteIndex: -1,
+      scheduledId: layers.quoteItem?.id || null
     };
   }
 
